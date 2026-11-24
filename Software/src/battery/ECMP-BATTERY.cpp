@@ -10,7 +10,7 @@ static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
 static uint8_t jdd_dtc_count = 0;
 static String reset_log = "Not run yet";
 
-// Verified eCMP v2 Real SOH signals (broadcast 0x5B5 lo12 * 0.03% + UDS 0xDF49/0xDF44)
+// Verified eCMP v2 / STLA Real SOH signals (broadcast 0x5B5 lo12 * 0.03% + UDS 0xDF49/0xDF44)
 static constexpr uint16_t PID_SOH_PACK = 0xDF49;
 static constexpr uint16_t PID_SOH_MIN_CELL = 0xDF44;
 static uint16_t soh_5b5_pptt = 0;      // 0..10000 (0.01% units)
@@ -38,7 +38,7 @@ static void log_reset_step(const char* label, const CAN_frame& rx) {
   reset_log += buf;
 }
 
-// Universal Stellantis eCMP v2 4-bit PSA nibble-sum checksum
+// Universal Stellantis eCMP v2 / STLA 4-bit PSA nibble-sum checksum
 static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t counter, bool cnt_in_high_nibble) {
   uint8_t cnt = counter & 0x0F;
   int sum = ((frame.ID >> 8) & 0xF) + ((frame.ID >> 4) & 0xF) + (frame.ID & 0xF) + cnt;
@@ -54,6 +54,7 @@ static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t count
 }
 
 void EcmpBattery::update_values() {
+  // Auto-sizes 102S (54 kWh eCMP v2), 96S (82 kWh STLA Medium e-3008), or 108S from 0x583
   if (NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY >= 80 && NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY <= MAX_AMOUNT_CELLS) {
     datalayer_battery->info.number_of_cells = NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY;
     datalayer_battery->info.max_design_voltage_dV =
@@ -212,7 +213,7 @@ String EcmpBattery::get_uds_info_html() {
   content << "<h4>" << label << ": " << (val == na_val ? "N/A" : String(val)) << unit << "</h4>"
 #define H4_BOOL(label, flag) content << "<h4>" << label << ": " << (flag ? "Yes" : "No") << "</h4>"
 
-  content << "<h3>Stellantis eCMP v2 (54 kWh / TBMU) Status</h3>";
+  content << "<h3>Stellantis eCMP v2 / STLA (TBMU) Status</h3>";
 
   content << "<h4>Emulator Contactor Cmd State: ";
   switch (cmd_state) {
@@ -685,7 +686,7 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
-  static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle — exact match to working 247ce62!)
+  static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle — exact match to working 247ce62)
   static uint8_t sec_counter = 0;
   static unsigned long first_rx_ms = 0;
 
@@ -779,13 +780,15 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (HV_BATT_REAL_VOLT_HD > 200);
+  // Never assert hv_bus_active (0x186 B2=0x01) during PRECHARGE — only in CLOSED_HOLD or IDLE turn-off weld check!
+  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) ||
+                       (cmd_state == CMD_IDLE && HV_BATT_REAL_VOLT_HD > 200);
 
   if (!reset_active) {
     transmit_uds_can(currentMillis);
   }
 
-  // 250 ms UDS reset state machines (Car-TX paused while running!)
+  // 250 ms UDS reset state machines (Car-TX keeps running in clean CMD_IDLE so U110E/U114A never trigger!)
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
@@ -793,6 +796,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         if (timeSpentContactorReset == 0) {
           reset_log = "CONT: ";
         }
+        // Wait 1.0s in clean CMD_IDLE (0x27A=4E 10, 0x448=0x00) before starting UDS reset
         if (timeSpentContactorReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
           ContactorResetStatemachine = 1;
@@ -892,10 +896,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         else { UserRequestIsolationReset = false; IsolationResetStatemachine = COMPLETED_STATE; timeSpentIsolationReset = COMPLETED_STATE; countIsolationReset = 0; }
       }
     }
-  }
-
-  if (reset_active) {
-    return;
   }
 
   // Exact working 247ce62 5 ms Micro-Slice Scheduler (max 3-4 frames per 5ms tick!)
