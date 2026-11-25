@@ -2,7 +2,8 @@
 #define STELLANTIS_ECMP_BATTERY_H
 #include "UdsCanBattery.h"
 
-// Rewritten for Stellantis eCMP v2 (54 kWh 102S: Fiat 600e, 2025 e-208, e-2008, Avenger, Mokka-e, STLA/TBMU)
+// Stellantis eCMP v2 (54 kWh 102S: Peugeot e-208/e-2008, Fiat 600e, Avenger, Corsa/Mokka-e)
+// & STLA Medium (73/82 kWh 96S: Peugeot e-3008 / e-5008, Opel Grandland Electric)
 #define SIMULATE_FULL_CAR_ECMPV2
 
 class EcmpBattery : public UdsCanBattery {
@@ -46,7 +47,7 @@ class EcmpBattery : public UdsCanBattery {
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
   static const int DEFAULT_NUMBER_OF_CELLS = 102;
-  static const int MAX_PACK_VOLTAGE_DV = 4335;  // 102 * 4.25V
+  static const int MAX_PACK_VOLTAGE_DV = 4335;  // 102 * 4.25V (auto-updates from 0x583 for 96S/102S/108S)
   static const int MIN_PACK_VOLTAGE_DV = 3060;  // 102 * 3.00V
   static const int MAX_CELL_DEVIATION_MV = 150;
   static const int MAX_CELL_VOLTAGE_MV = 4250;
@@ -84,7 +85,7 @@ class EcmpBattery : public UdsCanBattery {
   uint32_t ticks_552 = 0x01B113CC;
 
   // ============================================================================
-  // eCMP v2 Car-TX CAN frames (verified against Fiat 600e 54 kWh 102S logs)
+  // eCMP v2 / STLA Car-TX CAN frames (verified against Fiat 600e & e-3008 logs)
   // ============================================================================
   // 10 ms frames
   CAN_frame TX_046 = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x046, .data = {0x00, 0x00, 0x00, 0x08}};
@@ -173,12 +174,12 @@ class EcmpBattery : public UdsCanBattery {
   static const uint16_t PID_BATTERY_SERIAL = 0xF18C;
   static const uint16_t PID_DATE_OF_MANUFACTURE = 0xF18B;
 
-  // Decoded eCMP v2 BMS telemetry
+  // Decoded eCMP v2 / STLA BMS telemetry
   uint16_t cellvoltages[108] = {0};
   int8_t celltemps[56] = {0};
   bool celltemp_valid[56] = {false};
 
-  uint16_t HV_BATT_SOC = 1022;
+  uint16_t HV_BATT_SOC = 1022;  // 0..1000 valid; 1022=boot/invalid
   uint16_t HV_BATT_SOH = 1000;
   uint16_t HV_BATT_REAL_VOLT_HD = 0;
   int16_t HV_BATT_REAL_CURR_HD = 0;
