@@ -23,6 +23,7 @@
 #include "DALY-BMS.h"
 #include "ECMP-BATTERY.h"
 #include "ENNOID-BMS.h"
+#include "FIAT-500E-BATTERY.h"
 #include "FORD-MACH-E-BATTERY.h"
 #include "FOXESS-BATTERY.h"
 #include "GEELY-GEOMETRY-C-BATTERY.h"
@@ -129,6 +130,8 @@ const char* name_for_battery_type(BatteryType type) {
       return CmpSmartCarBattery::Name;
     case BatteryType::EnnoidBMS:
       return EnnoidBms::Name;
+    case BatteryType::Fiat500e:
+      return Fiat500eBattery::Name;
     case BatteryType::FordMachE:
       return FordMachEBattery::Name;
     case BatteryType::Foxess:
@@ -298,6 +301,8 @@ Battery* create_battery(BatteryType type) {
       return new CmpSmartCarBattery();
     case BatteryType::EnnoidBMS:
       return new EnnoidBms();
+    case BatteryType::Fiat500e:
+      return new Fiat500eBattery();
     case BatteryType::FordMachE:
       return new FordMachEBattery();
     case BatteryType::Foxess:
@@ -407,6 +412,7 @@ bool battery_supports_double(BatteryType type) {
     case BatteryType::BmwIX:
     case BatteryType::CmfaEv:
     case BatteryType::CmpSmartCar:
+    case BatteryType::Fiat500e:
     case BatteryType::StellantisEcmp:
     case BatteryType::Kia64FD:
     case BatteryType::KiaHyundai64:
@@ -456,6 +462,7 @@ bool battery_detects_capacity(BatteryType type) {
     case BatteryType::ChargebyteCCSBattery:
     case BatteryType::CmfaEv:
     case BatteryType::CmpSmartCar:
+    case BatteryType::Fiat500e:
     case BatteryType::FordMachE:
     case BatteryType::GeelyGeometryC:
     case BatteryType::GeelySea:
@@ -567,6 +574,9 @@ void setup_battery() {
           break;
         case BatteryType::CmpSmartCar:
           battery2 = new CmpSmartCarBattery(&datalayer.battery2, can_config.battery_double);
+          break;
+        case BatteryType::Fiat500e:
+          battery2 = new Fiat500eBattery(&datalayer.battery2, can_config.battery_double);
           break;
         case BatteryType::StellantisEcmp:
           battery2 = new EcmpBattery(&datalayer.battery2, can_config.battery_double);
