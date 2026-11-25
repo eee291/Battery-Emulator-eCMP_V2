@@ -10,6 +10,9 @@ static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
 static uint8_t jdd_dtc_count = 0;
 static String reset_log = "Not run yet";
 
+// 50ms Car-TX quiet window whenever 0x694 starts a multi-frame ISO-TP reply (e.g., Read DTC 59 02!)
+static unsigned long isotp_quiet_until_ms = 0;
+
 // Verified eCMP v2 / STLA Real SOH signals (broadcast 0x5B5 lo12 * 0.03% + UDS 0xDF49/0xDF44)
 static constexpr uint16_t PID_SOH_PACK = 0xDF49;
 static constexpr uint16_t PID_SOH_MIN_CELL = 0xDF44;
@@ -321,6 +324,12 @@ String EcmpBattery::get_uds_info_html() {
 }
 
 void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
+  // Pause Car-TX for 50ms whenever 0x694 starts a multi-frame ISO-TP response (e.g. Read DTC 59 02!)
+  // so 1ms Consecutive Frames (21, 22, 23...) never collide with the 5ms Car-TX loop!
+  if (rx_frame.ID == 0x694 && rx_frame.DLC >= 2 && (rx_frame.data.u8[0] & 0xF0) == 0x10) {
+    isotp_quiet_until_ms = millis() + 50;
+  }
+
   if (!(UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset || UserRequestBmsReset)) {
     if (handle_incoming_uds_can_frame(rx_frame)) {
       return;
@@ -505,7 +514,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x5B5:  // Two 12-bit signals (invalid=0xFFE): hi12=SOH_R (0x3E8=100%), lo12=Real SOH_C (*0.03% = *3 pptt)
+    case 0x5B5:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 3) {
         uint16_t raw_soh_c = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[2];
@@ -636,20 +645,34 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           closed_confirmed_ms = 0;
         }
       } else if (UserRequestIsolationReset) {
-        if (rx_frame.data.u8[0] == 0x06 && rx_frame.data.u8[1] == 0x50 && rx_frame.data.u8[2] == 0x03) {
-          IsolationResetStatemachine = 2;
+        uint8_t sid = rx_frame.data.u8[1];
+        uint8_t sub = rx_frame.data.u8[2];
+        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
+          break;
         }
-        if (rx_frame.data.u8[0] == 0x05 && rx_frame.data.u8[1] == 0x71 && rx_frame.data.u8[2] == 0x01) {
-          IsolationResetStatemachine = 4;
-        }
-        if (rx_frame.data.u8[0] == 0x05 && rx_frame.data.u8[1] == 0x71 && rx_frame.data.u8[2] == 0x03) {
-          if (rx_frame.data.u8[5] == 0x01) {
+        bool is_nrc = (sid == 0x7F);
+
+        if (IsolationResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1003", rx_frame);
+          IsolationResetStatemachine = (sid == 0x50) ? 2 : 6;
+        } else if (IsolationResetStatemachine == 3 && (sid == 0x71 || is_nrc)) {
+          if (is_nrc) log_reset_step("DF46", rx_frame);
+          IsolationResetStatemachine = (sid == 0x71) ? 4 : 6;
+        } else if (IsolationResetStatemachine == 5 && (sid == 0x71 || is_nrc)) {
+          if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
             IsolationResetStatemachine = 4;
-          } else if (rx_frame.data.u8[5] == 0x02) {
-            IsolationResetStatemachine = COMPLETED_STATE;
-            UserRequestIsolationReset = false;
-            timeSpentIsolationReset = COMPLETED_STATE;
+          } else {
+            log_reset_step("DF46", rx_frame);
+            IsolationResetStatemachine = 6;
           }
+        } else if (IsolationResetStatemachine == 7 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1001", rx_frame);
+          UserRequestIsolationReset = false;
+          IsolationResetStatemachine = COMPLETED_STATE;
+          timeSpentIsolationReset = COMPLETED_STATE;
+          cmd_state = CMD_IDLE;
+          state_entered_ms = 0;
+          closed_confirmed_ms = 0;
         }
       }
       break;
@@ -788,7 +811,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     transmit_uds_can(currentMillis);
   }
 
-  // 250 ms UDS reset state machines (Car-TX keeps running in clean CMD_IDLE so U110E/U114A never trigger!)
+  // 250 ms UDS reset state machines (Car-TX keeps running in clean CMD_IDLE!)
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
@@ -796,7 +819,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         if (timeSpentContactorReset == 0) {
           reset_log = "CONT: ";
         }
-        // Wait 1.0s in clean CMD_IDLE (0x27A=4E 10, 0x448=0x00) before starting UDS reset
         if (timeSpentContactorReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
           ContactorResetStatemachine = 1;
@@ -888,14 +910,38 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         state_entered_ms = 0;
       }
     } else if (UserRequestIsolationReset) {
-      if (IsolationResetStatemachine == 0) { transmit_can_frame(&ECMP_DIAG_START); IsolationResetStatemachine = 1; }
-      if (IsolationResetStatemachine == 2) { transmit_can_frame(&ECMP_ISOLATION_RESET_START); IsolationResetStatemachine = 3; }
-      if (IsolationResetStatemachine == 4) { transmit_can_frame(&ECMP_ISOLATION_RESET_PROGRESS); IsolationResetStatemachine = 5; }
-      if (++timeSpentIsolationReset > 40) {
-        if (countIsolationReset < 4) { countIsolationReset++; IsolationResetStatemachine = 0; timeSpentIsolationReset = 0; }
-        else { UserRequestIsolationReset = false; IsolationResetStatemachine = COMPLETED_STATE; timeSpentIsolationReset = COMPLETED_STATE; countIsolationReset = 0; }
+      if (IsolationResetStatemachine == 0) {
+        if (timeSpentIsolationReset == 0) {
+          reset_log = "ISO: ";
+        }
+        if (timeSpentIsolationReset >= 4) {
+          transmit_can_frame(&ECMP_DIAG_START);
+          IsolationResetStatemachine = 1;
+        }
+      } else if (IsolationResetStatemachine == 2) {
+        transmit_can_frame(&ECMP_ISOLATION_RESET_START);
+        IsolationResetStatemachine = 3;
+      } else if (IsolationResetStatemachine == 4) {
+        transmit_can_frame(&ECMP_ISOLATION_RESET_PROGRESS);
+        IsolationResetStatemachine = 5;
+      } else if (IsolationResetStatemachine == 6) {
+        transmit_can_frame(&ECMP_DIAG_STOP);
+        IsolationResetStatemachine = 7;
+      }
+      if (++timeSpentIsolationReset > 60) {
+        reset_log += "TIMEOUT";
+        UserRequestIsolationReset = false;
+        IsolationResetStatemachine = COMPLETED_STATE;
+        timeSpentIsolationReset = COMPLETED_STATE;
+        cmd_state = CMD_IDLE;
+        state_entered_ms = 0;
       }
     }
+  }
+
+  // Keep bus quiet for 50ms whenever 0x694 is streaming a multi-frame ISO-TP response (e.g. Read DTC 59 02!)
+  if (currentMillis < isotp_quiet_until_ms) {
+    return;
   }
 
   // Exact working 247ce62 5 ms Micro-Slice Scheduler (max 3-4 frames per 5ms tick!)
