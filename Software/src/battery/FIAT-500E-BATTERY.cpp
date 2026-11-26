@@ -125,7 +125,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   }
 
   switch (rx_frame.ID) {
-    case ID_BPCM_HV_150:  // 0x8009F8A0: I = raw*0.1 - 512.1A, V = raw*0.1 + 180.0V
+    case ID_BPCM_HV_150:  // 0x8009F8A0: I = raw*0.1 - 512.1A, V = raw*0.1 + 180.0V (internal stack voltage)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         hv_mode_150 = rx_frame.data.u8[0] & 0x03;
@@ -133,11 +133,17 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         hv_voltage_150_raw = static_cast<uint16_t>(((rx_frame.data.u8[3] & 0x0F) << 8) | rx_frame.data.u8[4]);
         hv_state_150 = rx_frame.data.u8[5] & 0x1F;
         hv_150_seen = true;
-        contactors_closed = (hv_voltage_150_raw >= 700 && hv_voltage_150_raw <= 3310);
+
+        // Firmware 0x8009F4F0 contactor sequencer state in B5 bits [4:3]:
+        //   1 (0x08) = Open / Idle
+        //   3 (0x18) = Precharging
+        //   2 (0x10) = Closed / Active
+        uint8_t cont_seq = (hv_state_150 >> 3) & 0x03;
+        contactors_closed = (cont_seq == 2);
       }
       return;
 
-    case ID_BPCM_CELLV_220:  // 0x800A92B0: 3x 13-bit cell voltages in mV
+    case ID_BPCM_CELLV_220:  // 0x800A92B0: 3x 13-bit live cell voltages in mV (Min / Max / Avg)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         bcast_cell_v_220_mV[0] = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x1F) << 8) | rx_frame.data.u8[1]);
@@ -188,7 +194,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       return;
 
-    case ID_BPCM_PACKV_356:  // 0x800A4270: 2x CellV (raw+1500 mV) + 2x PackV (raw+175 V)
+    case ID_BPCM_PACKV_356:  // 0x800A4270: Max cutoff limits (CellV = raw+1500 mV, PackV = raw+175 V)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         uint16_t c1 = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x0F) << 8) | rx_frame.data.u8[1]);
@@ -444,7 +450,7 @@ void Fiat500eBattery::update_values() {
       (static_cast<double>(datalayer_battery->status.real_soc) / 10000.0) *
       static_cast<double>(datalayer_battery->info.total_capacity_Wh));
 
-  // 3. Per-cell voltages (UDS primary, broadcast 0x356 / 0x220 min/max fallback, Playbook 1.6 safe)
+  // 3. Per-cell voltages (UDS primary, broadcast 0x220 live min/max fallback)
   for (int i = NUMBER_OF_CELLS; i < MAX_AMOUNT_CELLS; i++) {
     datalayer_battery->status.cell_voltages_mV[i] = 0;
   }
@@ -470,32 +476,31 @@ void Fiat500eBattery::update_values() {
   if (valid_cells > 0 && vmin != 0xFFFF) {
     datalayer_battery->status.cell_min_voltage_mV = vmin;
     datalayer_battery->status.cell_max_voltage_mV = vmax;
-  } else if (bcast_cell_v_356_mV[0] >= 2500 && bcast_cell_v_356_mV[1] >= 2500) {
-    datalayer_battery->status.cell_max_voltage_mV =
-        (bcast_cell_v_356_mV[0] >= bcast_cell_v_356_mV[1]) ? bcast_cell_v_356_mV[0] : bcast_cell_v_356_mV[1];
-    datalayer_battery->status.cell_min_voltage_mV =
-        (bcast_cell_v_356_mV[0] <= bcast_cell_v_356_mV[1]) ? bcast_cell_v_356_mV[0] : bcast_cell_v_356_mV[1];
   } else if (bcast_cell_v_220_mV[0] >= 2500 && bcast_cell_v_220_mV[0] <= 4500 &&
              bcast_cell_v_220_mV[1] >= 2500 && bcast_cell_v_220_mV[1] <= 4500) {
-    datalayer_battery->status.cell_max_voltage_mV =
-        (bcast_cell_v_220_mV[0] >= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
     datalayer_battery->status.cell_min_voltage_mV =
         (bcast_cell_v_220_mV[0] <= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
+    datalayer_battery->status.cell_max_voltage_mV =
+        (bcast_cell_v_220_mV[0] >= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
+    // Mirror the 3 broadcast cell readings into slots 0..2 when UDS cell polling is disabled
+    datalayer_battery->status.cell_voltages_mV[0] = bcast_cell_v_220_mV[0];
+    datalayer_battery->status.cell_voltages_mV[1] = bcast_cell_v_220_mV[1];
+    if (bcast_cell_v_220_mV[2] >= 2500 && bcast_cell_v_220_mV[2] <= 4500) {
+      datalayer_battery->status.cell_voltages_mV[2] = bcast_cell_v_220_mV[2];
+    }
   } else {
     datalayer_battery->status.cell_min_voltage_mV = 3700;
     datalayer_battery->status.cell_max_voltage_mV = 3700;
   }
 
-  // 4. Pack Voltage (0.1 V): Playbook 3.3 / ECMP-V2 pattern — only use 0x150 external HV link
-  //    when contactors are closed & >250V; otherwise use 0x356 internal pack V or cell sum!
-  if (hv_150_seen && contactors_closed && hv_voltage_150_raw >= 700 && hv_voltage_150_raw <= 3310) {
+  // 4. Pack Voltage (0.1 V): 0x150 measures internal battery stack voltage directly (raw*0.1 + 180.0V)
+  if (hv_150_seen && hv_voltage_150_raw > 200 && hv_voltage_150_raw <= 3310) {
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>(hv_voltage_150_raw + HV_VOLT_150_OFFSET_DV);
-  } else if (bcast_pack_v_356_V[0] >= 200 && bcast_pack_v_356_V[0] <= 460) {
-    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(bcast_pack_v_356_V[0] * 10);
-  } else if (bcast_pack_v_356_V[1] >= 200 && bcast_pack_v_356_V[1] <= 460) {
-    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(bcast_pack_v_356_V[1] * 10);
   } else if (valid_cells > 0 && sum_cells_mV > 0) {
     uint32_t est_pack_mV = (sum_cells_mV / valid_cells) * static_cast<uint32_t>(NUMBER_OF_CELLS);
+    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
+  } else if (bcast_cell_v_220_mV[0] >= 2500 && bcast_cell_v_220_mV[0] <= 4500) {
+    uint32_t est_pack_mV = static_cast<uint32_t>(bcast_cell_v_220_mV[0]) * static_cast<uint32_t>(NUMBER_OF_CELLS);
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
   } else if (datalayer_battery->status.voltage_dV == 0) {
     datalayer_battery->status.voltage_dV = 3700;
@@ -513,13 +518,25 @@ void Fiat500eBattery::update_values() {
        static_cast<int32_t>(datalayer_battery->status.current_dA)) /
       100;
 
-  // 6. Power Limits (W): verified 0x305 = 500 W/bit (0..125 kW)
+  // 6. Power Limits (W): prefer 0x305 (500 W/bit); fallback to 0x2C6 current limits * pack voltage
+  uint32_t p_discharge = 0;
+  uint32_t p_charge = 0;
   if (limits_305_seen) {
-    uint32_t p0 = (limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
-    uint32_t p1 = (limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
-    datalayer_battery->status.max_discharge_power_W = p0;
-    datalayer_battery->status.max_charge_power_W = p1;
+    p_discharge = (limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
+    p_charge = (limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
   }
+  if (p_discharge == 0 && curr_lim_2c6_dA[0] > 0 && curr_lim_2c6_dA[0] < 2047) {
+    p_discharge =
+        (static_cast<uint32_t>(curr_lim_2c6_dA[0]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
+        100UL;
+  }
+  if (p_charge == 0 && curr_lim_2c6_dA[1] > 0 && curr_lim_2c6_dA[1] < 2560) {
+    p_charge =
+        (static_cast<uint32_t>(curr_lim_2c6_dA[1]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
+        100UL;
+  }
+  datalayer_battery->status.max_discharge_power_W = p_discharge;
+  datalayer_battery->status.max_charge_power_W = p_charge;
 
   // 7. Temperatures (0.1 degC): verified 0x307 = raw - 40 degC
   int8_t tmin = 127;
@@ -545,7 +562,7 @@ void Fiat500eBattery::update_values() {
 
 String Fiat500eBattery::get_uds_info_html() {
   String content;
-  content.reserve(2500);
+  content.reserve(2600);
 
   content += "<h3>Fiat 500e (2020+) BPCM Status [" + String(BUILD_TAG) + "]</h3>";
 
@@ -564,18 +581,29 @@ String Fiat500eBattery::get_uds_info_html() {
       content += "CLOSED HOLD (0x1D8)";
       break;
   }
-  content += " | Link Closed: " + String(contactors_closed ? "YES" : "NO") + "</h4>";
+  content += "</h4>";
+
+  uint8_t cont_seq = (hv_state_150 >> 3) & 0x03;
+  content += "<h4>BPCM Physical Contactor State (0x150): ";
+  if (cont_seq == 1) {
+    content += "OPEN / IDLE (0x08)";
+  } else if (cont_seq == 3) {
+    content += "PRECHARGING (0x18)";
+  } else if (cont_seq == 2) {
+    content += "CLOSED / ACTIVE (0x10)";
+  } else {
+    content += "Raw=0x" + String(hv_state_150, HEX);
+  }
+  content += " | Closed: " + String(contactors_closed ? "YES" : "NO") + "</h4>";
 
   float v150 = (hv_voltage_150_raw <= 3310) ? (hv_voltage_150_raw + 1800) / 10.0f : -1.0f;
   float i150 = (hv_current_150_raw >= 1 && hv_current_150_raw <= 10241)
                    ? (static_cast<int32_t>(hv_current_150_raw) - 5121) / 10.0f
                    : 0.0f;
-  content += "<h4>0x150 HV: " + String(v150, 1) + " V | " + String(i150, 1) + " A (Mode=" + String(hv_mode_150) +
+  content += "<h4>0x150 HV Stack: " + String(v150, 1) + " V | " + String(i150, 1) + " A (Mode=" + String(hv_mode_150) +
              ", State=0x" + String(hv_state_150, HEX) + ")</h4>";
-  content += "<h4>0x356 Broadcast: PackV=" + String(bcast_pack_v_356_V[0]) + "V/" + String(bcast_pack_v_356_V[1]) +
-             "V | Cell=" + String(bcast_cell_v_356_mV[0]) + "mV/" + String(bcast_cell_v_356_mV[1]) + "mV</h4>";
-  content += "<h4>0x220 Cell mV: " + String(bcast_cell_v_220_mV[0]) + " / " + String(bcast_cell_v_220_mV[1]) + " / " +
-             String(bcast_cell_v_220_mV[2]) + " mV</h4>";
+  content += "<h4>0x220 Live Cell mV: " + String(bcast_cell_v_220_mV[0]) + " / " + String(bcast_cell_v_220_mV[1]) +
+             " / " + String(bcast_cell_v_220_mV[2]) + " mV</h4>";
   content += "<h4>0x2C6 Current Limits: " + String(curr_lim_2c6_dA[0] / 10.0f, 1) + " A / " +
              String(curr_lim_2c6_dA[1] / 10.0f, 1) + " A</h4>";
   content += "<h4>0x305 Power Limits (kW): " + String(limit_305_raw[0] * 0.5f, 1) + ", " +
@@ -584,6 +612,8 @@ String Fiat500eBattery::get_uds_info_html() {
              String(limit_305_raw[5] * 0.5f, 1) + "</h4>";
   content += "<h4>0x306 SOC: Fine=" + String(soc_fine_raw) + "/4095 | Coarse=" + String(soc_coarse_raw) +
              "/255 | Display=" + String(soc_display_raw) + "/255 | B2=" + String(soh_306_b2_raw) + "</h4>";
+  content += "<h4>0x356 Cutoff Limits: PackV=" + String(bcast_pack_v_356_V[0]) + "V/" + String(bcast_pack_v_356_V[1]) +
+             "V | Cell=" + String(bcast_cell_v_356_mV[0]) + "mV/" + String(bcast_cell_v_356_mV[1]) + "mV</h4>";
   content += "<h4>SOH (UDS 0xA029 / 0x306): " + String(soh_pptt / 100.0f, 2) + "%</h4>";
   content += "<h4>Last Reset Log: " + reset_log + "</h4>";
   content += "<h4>Press Open Contactors before running BMS Reset.</h4>";

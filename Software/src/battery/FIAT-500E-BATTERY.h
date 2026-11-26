@@ -6,12 +6,13 @@
 // ----------------------------------------------------------------------------
 // Architecture modelled on ECMP-V2-BATTERY (UdsCanBattery):
 //   - 0x150 HV V/I (0x8009F8A0): I = raw*0.1 - 512.1 A, V = raw*0.1 + 180.0 V
-//   - 0x220 Cell V (0x800A92B0): 3x 13-bit mV (0..5000 mV)
-//   - 0x2C6 CurrLim(0x80090FB8): 2x 12-bit 0.1 A/bit
+//   - 0x150 State  (0x8009F4F0): B5[4:3] -> 1(0x08)=Open, 3(0x18)=Precharge, 2(0x10)=Closed
+//   - 0x220 Cell V (0x800A92B0): 3x 13-bit live cell voltages in mV (0..5000 mV)
+//   - 0x2C6 CurrLim(0x80090FB8): 2x 12-bit current limits (0.1 A/bit)
 //   - 0x305 Power  (0x800A40F0): 6x u8 * 500 W (0..125 kW)
-//   - 0x306 SOC    (0x800AE638): SOC_Fine=raw*100/4095%, B4/B5=raw*100/255%
+//   - 0x306 SOC    (0x800AE638): SOC_Fine=raw*100/4095%, B4/B5=raw*100/255%, B2=0.2%+50%
 //   - 0x307 Temps  (0x800A02C0): 5x u8 - 40 degC (-40..+214, 0xFF=SNA)
-//   - 0x356 V/Cell (0x800A4270): CellV = raw+1500 mV, PackV = raw+175 V
+//   - 0x356 Limits (0x800A4270): Max cutoff limits (CellV = raw+1500 mV, PackV = raw+175 V)
 //   - E2E CRC-8    (0x80023C28): SAE J1850 poly 0x1D, init 0xFF, xorout 0xFF
 //   - UDS 0x7E7/7EF: 0xA029 (7B SOH B0 * 100/255%), 0xA100..8 (24B 1 mV/bit)
 // ============================================================================
@@ -26,7 +27,7 @@
 
 // Playbook 2.3: keep pid_scan_list[] free of multi-frame DIDs by default (0 = DTC-only UDS;
 // live pack V, current, SOC, SOH, temps, power limits, and cell min/max all come from CAN broadcasts).
-// Set to 1 to also poll per-cell voltages (0xA100..0xA107/8, 24B) + UDS SOH (0xA029, 7B).
+// Set to 1 to also poll all 96/108 individual cell voltages (0xA100..0xA107/8) + UDS SOH (0xA029).
 #define FIAT500E_POLL_CELL_DIDS 0
 
 class Fiat500eBattery : public UdsCanBattery {
@@ -58,7 +59,7 @@ class Fiat500eBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  static constexpr const char* BUILD_TAG = "v0.5-uds";
+  static constexpr const char* BUILD_TAG = "v0.6-uds";
 
 #if FIAT500E_PACK_VARIANT == 1
   static const int NUMBER_OF_CELLS = 108;
