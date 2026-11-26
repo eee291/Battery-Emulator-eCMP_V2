@@ -101,7 +101,7 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
 
   // Verified 0x800A5348: 7-byte DID; B0 (data[0]) is uint8 scaled 100/255 %/bit
   if (pid == 0xA029 && data != nullptr && length >= 1) {
-    if (data[0] > 0 && data[0] <= 255) {
+    if (data[0] > 0) {
       soh_pptt = static_cast<uint16_t>((static_cast<uint32_t>(data[0]) * 10000UL) / 255UL);
       uds_soh_seen = true;
     }
@@ -430,7 +430,7 @@ void Fiat500eBattery::update_values() {
   if (soc_fine_raw > 0 && soc_fine_raw <= SOC_FINE_FULL_SCALE) {
     datalayer_battery->status.real_soc =
         static_cast<uint16_t>((static_cast<uint32_t>(soc_fine_raw) * 10000UL) / SOC_FINE_FULL_SCALE);
-  } else if (soc_coarse_raw > 0 && soc_coarse_raw <= 255) {
+  } else if (soc_coarse_raw > 0) {
     datalayer_battery->status.real_soc =
         static_cast<uint16_t>((static_cast<uint32_t>(soc_coarse_raw) * 10000UL) / 255UL);
   }
