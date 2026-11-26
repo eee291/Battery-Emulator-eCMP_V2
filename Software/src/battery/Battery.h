@@ -64,7 +64,7 @@ enum class BatteryType {
   GrowattLv = 57,
   StellantisProOne = 58,
   BYDBatteryBoxPremium = 59,
-  Fiat500e, = 60
+  Fiat500e = 60,
   Highest
 };
 
