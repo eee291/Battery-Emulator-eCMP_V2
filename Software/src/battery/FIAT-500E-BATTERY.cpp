@@ -18,8 +18,6 @@ static void log_reset_step(String& log, const char* label, const CAN_frame& rx) 
   log += buf;
 }
 
-// Verified CAN E2E CRC-8 from Crc_CalculateCRC8 @ 0x80023C28:
-// SAE J1850 CRC-8: Poly = 0x1D (MSB-first), Init = 0xFF, XorOut = 0xFF, no DataID
 uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   uint8_t crc = 0xFF;
   for (uint8_t i = 0; i < len; i++) {
@@ -54,6 +52,81 @@ void Fiat500eBattery::apply_e2e_3fd(uint8_t counter) {
   TX_3FD.data.u8[7] = crc8_sae_j1850(TX_3FD.data.u8, 7);
 }
 
+// Snoops 0x7EF ISO-TP replies for 59 02 (ReadDTCInformation) or 54 (ClearDTC)
+// to raise/clear EVENT_HVIL_FAILURE (P0A0A / P0A0C / P0A0D) just like ECMP-V2!
+void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
+  if (rx.ID != UDS_RSP_ID || rx.DLC < 2) {
+    return;
+  }
+  uint8_t pci = rx.data.u8[0] & 0xF0;
+  if (pci == 0x00) {
+    uint8_t l = rx.data.u8[0] & 0x0F;
+    if (l == 1 && rx.data.u8[1] == 0x54) {  // ClearDTC positive response
+      has_hvil_dtc = false;
+      has_crash_or_weld_dtc = false;
+      has_iso_dtc = false;
+      snoop_len = 0;
+      return;
+    }
+    if (l >= 3 && l <= 7 && rx.data.u8[1] == 0x59 && rx.data.u8[2] == 0x02) {
+      memcpy(snoop_buf, &rx.data.u8[1], l);
+      snoop_len = l;
+      snoop_idx = l;
+    } else {
+      return;
+    }
+  } else if (pci == 0x10) {
+    uint16_t l = static_cast<uint16_t>(((rx.data.u8[0] & 0x0F) << 8) | rx.data.u8[1]);
+    if (l >= 3 && rx.data.u8[2] == 0x59 && rx.data.u8[3] == 0x02) {
+      snoop_len = (l > sizeof(snoop_buf)) ? sizeof(snoop_buf) : l;
+      memcpy(snoop_buf, &rx.data.u8[2], 6);
+      snoop_idx = 6;
+    } else {
+      snoop_len = 0;
+    }
+    return;
+  } else if (pci == 0x20 && snoop_len > 0) {
+    if (snoop_idx < sizeof(snoop_buf)) {
+      uint16_t rem = (snoop_len > snoop_idx) ? (snoop_len - snoop_idx) : 0;
+      uint16_t space = sizeof(snoop_buf) - snoop_idx;
+      uint8_t n = 7;
+      if (rem < n)
+        n = static_cast<uint8_t>(rem);
+      if (space < n)
+        n = static_cast<uint8_t>(space);
+      if (n > 0) {
+        memcpy(&snoop_buf[snoop_idx], &rx.data.u8[1], n);
+        snoop_idx += n;
+      }
+    }
+  } else {
+    return;
+  }
+
+  if (snoop_len >= 3 && snoop_idx >= snoop_len) {
+    bool hvil = false, crash_weld = false, iso = false;
+    for (uint16_t i = 3; i + 3 < snoop_len; i += 4) {
+      uint16_t code16 = static_cast<uint16_t>((static_cast<uint16_t>(snoop_buf[i]) << 8) | snoop_buf[i + 1]);
+      uint8_t st = snoop_buf[i + 3];
+      // Check active / pending / confirmed status bits (0x01 = active, 0x08 = confirmed)
+      if ((st & 0x09) != 0) {
+        if (code16 == 0x0A0A || code16 == 0x0A0C || code16 == 0x0A0D)
+          hvil = true;
+        if (code16 == 0x167B || code16 == 0xA73C || code16 == 0x9CE9 || code16 == 0x0AA1 || code16 == 0x0AA4 ||
+            code16 == 0x0A95)
+          crash_weld = true;
+        if (code16 == 0x1E1B || code16 == 0x0AA6 || code16 == 0x0AA7)
+          iso = true;
+      }
+    }
+    has_hvil_dtc = hvil;
+    has_crash_or_weld_dtc = crash_weld;
+    has_iso_dtc = iso;
+    snoop_len = 0;
+    snoop_idx = 0;
+  }
+}
+
 void Fiat500eBattery::setup(void) {
   strncpy(datalayer.system.info.battery_protocol, Name, 63);
   datalayer.system.info.battery_protocol[63] = '\0';
@@ -79,13 +152,15 @@ void Fiat500eBattery::setup(void) {
   static const uint16_t pid_scan_list[] = {0xA100, 0xA101, 0xA102, 0xA103, 0xA104,
                                            0xA105, 0xA106, 0xA107, 0xA029};
 #endif
-  set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
+#else
+  // Keep 1 PID in scan list so UdsCanBattery automatically cycles into background 19 02 Read DTC!
+  static const uint16_t pid_scan_list[] = {0xA029};
 #endif
+  set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
 }
 
 uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) {
   (void)value;
-  // Verified 0x800ABB60: 24 bytes = 12x u16 BE in 1 mV/bit (0xFFFF = invalid)
   if (pid >= 0xA100 && pid <= 0xA108 && data != nullptr) {
     uint8_t base = static_cast<uint8_t>((pid - 0xA100) * 12);
     for (uint8_t i = 0; i < 12 && (base + i) < NUMBER_OF_CELLS; i++) {
@@ -99,7 +174,6 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
     return 0;
   }
 
-  // Verified 0x800A5348: 7-byte DID; B0 (data[0]) is uint8 scaled 100/255 %/bit
   if (pid == 0xA029 && data != nullptr && length >= 1) {
     if (data[0] > 0) {
       soh_pptt = static_cast<uint16_t>((static_cast<uint32_t>(data[0]) * 10000UL) / 255UL);
@@ -112,12 +186,13 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
 }
 
 void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
-  // Pause Car-TX for 50 ms whenever 0x7EF starts a multi-frame ISO-TP reply (Playbook 2.3 / ECMP-V2 pattern)
-  if (rx_frame.ID == UDS_RSP_ID && rx_frame.DLC >= 2 && (rx_frame.data.u8[0] & 0xF0) == 0x10) {
-    isotp_quiet_until_ms = millis() + 50;
+  if (rx_frame.ID == UDS_RSP_ID && rx_frame.DLC >= 2) {
+    if ((rx_frame.data.u8[0] & 0xF0) == 0x10) {
+      isotp_quiet_until_ms = millis() + 50;
+    }
+    snoop_uds_dtc_response(rx_frame);
   }
 
-  // Let UdsCanBattery handle 0x7EF PID/DTC replies unless a manual BMS soft reset is active
   if (!user_request_bms_reset) {
     if (handle_incoming_uds_can_frame(rx_frame)) {
       return;
@@ -125,7 +200,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   }
 
   switch (rx_frame.ID) {
-    case ID_BPCM_HV_150:  // 0x8009F8A0: I = raw*0.1 - 512.1A, V = raw*0.1 + 180.0V (internal stack voltage)
+    case ID_BPCM_HV_150:  // 0x8009F8A0: I = (raw - 5120)*0.1 A, V = raw*0.1 + 180.0 V (HV Stack)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         hv_mode_150 = rx_frame.data.u8[0] & 0x03;
@@ -133,17 +208,12 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         hv_voltage_150_raw = static_cast<uint16_t>(((rx_frame.data.u8[3] & 0x0F) << 8) | rx_frame.data.u8[4]);
         hv_state_150 = rx_frame.data.u8[5] & 0x1F;
         hv_150_seen = true;
-
-        // Firmware 0x8009F4F0 contactor sequencer state in B5 bits [4:3]:
-        //   1 (0x08) = Open / Idle
-        //   3 (0x18) = Precharging
-        //   2 (0x10) = Closed / Active
-        uint8_t cont_seq = (hv_state_150 >> 3) & 0x03;
-        contactors_closed = (cont_seq == 2);
+        // 0x150 State 0x08 = Physical Contactors Open / Idle
+        contactors_closed = (hv_state_150 != BPCM_CONT_OPEN_IDLE && hv_state_150 != 0);
       }
       return;
 
-    case ID_BPCM_CELLV_220:  // 0x800A92B0: 3x 13-bit live cell voltages in mV (Min / Max / Avg)
+    case ID_BPCM_CELLV_220:  // 0x800A92B0: 3x 13-bit live cell voltages in mV
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         bcast_cell_v_220_mV[0] = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x1F) << 8) | rx_frame.data.u8[1]);
@@ -194,7 +264,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       return;
 
-    case ID_BPCM_PACKV_356:  // 0x800A4270: Max cutoff limits (CellV = raw+1500 mV, PackV = raw+175 V)
+    case ID_BPCM_PACKV_356:  // 0x800A4270: 2x Cutoff CellV (raw+1500 mV) + 2x Cutoff PackV (raw+175 V)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         uint16_t c1 = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x0F) << 8) | rx_frame.data.u8[1]);
@@ -213,7 +283,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       if (user_request_bms_reset && rx_frame.DLC >= 3) {
         uint8_t sid = rx_frame.data.u8[1];
         if (sid == 0x7F && rx_frame.DLC >= 4 && rx_frame.data.u8[3] == 0x78) {
-          return;  // ResponsePending: keep waiting
+          return;
         }
         bool is_nrc = (sid == 0x7F);
         if (bms_reset_sm == 1 && (sid == 0x50 || is_nrc)) {
@@ -256,7 +326,6 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
 }
 
 void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
-  // Playbook 2.2: Wait-for-RX guard (1 gentle wake frame / 100ms when pack is silent) + 600ms passive boot listen
   if (datalayer_battery->status.CAN_battery_still_alive == 0) {
     first_rx_ms = 0;
     cmd_state = CMD_IDLE;
@@ -278,8 +347,8 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // --- Contactor Command State Machine (ECMP-V2 pattern, Playbook 3.3 / 3.4) ---
-  bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset;
+  // --- Contactor Command State Machine ---
+  bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset || has_hvil_dtc;
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
       cmd_state = CMD_IDLE;
@@ -330,19 +399,18 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  // Run UdsCanBattery DTC & optional PID polling when no manual BMS soft reset is active
   if (!user_request_bms_reset) {
     transmit_uds_can(currentMillis);
   }
 
-  // --- 250 ms BMS Soft Reset State Machine (10 03 -> 11 03 only; Clear DTCs is handled separately by UdsCanBattery) ---
+  // --- 250 ms BMS Soft Reset State Machine (10 03 -> 11 03 only) ---
   if (user_request_bms_reset && (currentMillis - previousMillis250 >= INTERVAL_250_MS)) {
     previousMillis250 = currentMillis;
     if (bms_reset_sm == 0) {
       if (bms_reset_ticks == 0) {
         reset_log = "BMSRST: ";
       }
-      if (bms_reset_ticks >= 4) {  // ~1s clean CMD_IDLE before starting UDS reset
+      if (bms_reset_ticks >= 4) {
         transmit_can_frame(&UDS_DIAG_EXT);
         bms_reset_sm = 1;
       }
@@ -374,57 +442,72 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Playbook 2.1: 5 ms Micro-Slice Scheduler (max 3 Car-TX frames per 5 ms tick!)
+  // Playbook 2.1: 5 ms Micro-Slice Scheduler (max 3 Car-TX frames per 5 ms tick!
+  // E2E frames 0x340, 0x3FD, 0x3D2 sent at 20 ms to prevent 90 ms timeout U188500!)
   if (currentMillis - previousMillis5 >= 5) {
     previousMillis5 = currentMillis;
     slice_5ms = static_cast<uint8_t>((slice_5ms + 1) % 200);
 
-    // 10 ms: 0x1D8 (SAE J1850 E2E Contactor Enable) + 0x1D7
-    if ((slice_5ms % 2) == 0) {
-      counter_1d8 = (counter_1d8 + 1) & 0x0F;
-      // Firmware 0x80089310 expects bits[3:0] = 0x03 (cmd=3, flags=0) to request close
-      bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-      uint8_t cmd_val = req_close ? 3 : 0;  // B1[1:0]
-      uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
-      pack_and_sign_1d8(cmd_val, false, false, veh_st, counter_1d8);
-      transmit_can_frame(&TX_1D8);
-      transmit_can_frame(&TX_1D7);
-    }
-
-    // 20 ms: 0x15A + 0x0B4 + 0x108
-    if ((slice_5ms % 4) == 1) {
-      transmit_can_frame(&TX_15A);
-      transmit_can_frame(&TX_0B4);
-      transmit_can_frame(&TX_108);
-    }
-
-    // 100 ms staggered slots
-    switch (slice_5ms % 20) {
-      case 3:
+    switch (slice_5ms % 4) {
+      case 0:  // 20 ms slot A (10 ms for 0x1D8/1D7 via case 0 & 2)
+        counter_1d8 = (counter_1d8 + 1) & 0x0F;
+        {
+          bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
+          uint8_t cmd_val = req_close ? 3 : 1;  // 0b01 = valid idle open, 0b11 = close req (0x80089310)
+          uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
+          pack_and_sign_1d8(cmd_val, false, false, veh_st, counter_1d8);
+        }
+        transmit_can_frame(&TX_1D8);
+        transmit_can_frame(&TX_1D7);
         counter_340 = (counter_340 + 1) & 0x0F;
         apply_e2e_340(counter_340);
         transmit_can_frame(&TX_340);
-        transmit_can_frame(&TX_212);
         break;
-      case 7:
+
+      case 1:  // 20 ms slot B
+        transmit_can_frame(&TX_15A);
+        transmit_can_frame(&TX_0B4);
         counter_3fd = (counter_3fd + 1) & 0x0F;
         apply_e2e_3fd(counter_3fd);
         transmit_can_frame(&TX_3FD);
-        transmit_can_frame(&TX_38C);
         break;
-      case 11:
+
+      case 2:  // 20 ms slot C (10 ms for 0x1D8/1D7)
+        counter_1d8 = (counter_1d8 + 1) & 0x0F;
+        {
+          bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
+          uint8_t cmd_val = req_close ? 3 : 1;
+          uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
+          pack_and_sign_1d8(cmd_val, false, false, veh_st, counter_1d8);
+        }
+        transmit_can_frame(&TX_1D8);
+        transmit_can_frame(&TX_1D7);
         counter_3d2 = (counter_3d2 + 1) & 0x0F;
         apply_e2e_3d2(counter_3d2);
         transmit_can_frame(&TX_3D2);
-        transmit_can_frame(&TX_39E);
-        transmit_can_frame(&TX_3D1);
         break;
-      case 15:
-        transmit_can_frame(&TX_3E0);
-        transmit_can_frame(&TX_3EE);
-        transmit_can_frame(&TX_5A8);
-        break;
-      default:
+
+      case 3:  // 20 ms slot D + 100 ms staggered slow frames (max 3 frames total)
+        transmit_can_frame(&TX_108);
+        switch (slice_5ms % 20) {
+          case 3:
+            transmit_can_frame(&TX_212);
+            transmit_can_frame(&TX_38C);
+            break;
+          case 7:
+            transmit_can_frame(&TX_39E);
+            transmit_can_frame(&TX_3D1);
+            break;
+          case 11:
+            transmit_can_frame(&TX_3E0);
+            transmit_can_frame(&TX_3EE);
+            break;
+          case 15:
+            transmit_can_frame(&TX_5A8);
+            break;
+          default:
+            break;
+        }
         break;
     }
   }
@@ -450,7 +533,7 @@ void Fiat500eBattery::update_values() {
       (static_cast<double>(datalayer_battery->status.real_soc) / 10000.0) *
       static_cast<double>(datalayer_battery->info.total_capacity_Wh));
 
-  // 3. Per-cell voltages (UDS primary, broadcast 0x220 live min/max fallback)
+  // 3. Per-cell voltages (UDS primary, broadcast 0x220 live min/max fallback!)
   for (int i = NUMBER_OF_CELLS; i < MAX_AMOUNT_CELLS; i++) {
     datalayer_battery->status.cell_voltages_mV[i] = 0;
   }
@@ -482,32 +565,23 @@ void Fiat500eBattery::update_values() {
         (bcast_cell_v_220_mV[0] <= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
     datalayer_battery->status.cell_max_voltage_mV =
         (bcast_cell_v_220_mV[0] >= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
-    // Mirror the 3 broadcast cell readings into slots 0..2 when UDS cell polling is disabled
-    datalayer_battery->status.cell_voltages_mV[0] = bcast_cell_v_220_mV[0];
-    datalayer_battery->status.cell_voltages_mV[1] = bcast_cell_v_220_mV[1];
-    if (bcast_cell_v_220_mV[2] >= 2500 && bcast_cell_v_220_mV[2] <= 4500) {
-      datalayer_battery->status.cell_voltages_mV[2] = bcast_cell_v_220_mV[2];
-    }
   } else {
     datalayer_battery->status.cell_min_voltage_mV = 3700;
     datalayer_battery->status.cell_max_voltage_mV = 3700;
   }
 
-  // 4. Pack Voltage (0.1 V): 0x150 measures internal battery stack voltage directly (raw*0.1 + 180.0V)
-  if (hv_150_seen && hv_voltage_150_raw > 200 && hv_voltage_150_raw <= 3310) {
+  // 4. Pack Voltage (0.1 V): 0x150 HV Stack Voltage (verified 381.6V = 96 * 3.975V!)
+  if (hv_150_seen && hv_voltage_150_raw > 0 && hv_voltage_150_raw <= 3310) {
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>(hv_voltage_150_raw + HV_VOLT_150_OFFSET_DV);
   } else if (valid_cells > 0 && sum_cells_mV > 0) {
     uint32_t est_pack_mV = (sum_cells_mV / valid_cells) * static_cast<uint32_t>(NUMBER_OF_CELLS);
-    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
-  } else if (bcast_cell_v_220_mV[0] >= 2500 && bcast_cell_v_220_mV[0] <= 4500) {
-    uint32_t est_pack_mV = static_cast<uint32_t>(bcast_cell_v_220_mV[0]) * static_cast<uint32_t>(NUMBER_OF_CELLS);
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
   } else if (datalayer_battery->status.voltage_dV == 0) {
     datalayer_battery->status.voltage_dV = 3700;
   }
 
-  // 5. Pack Current (0.1 A): verified 0x150 = raw*0.1 - 512.1 A (valid 1..10241; 0x3FFF = SNA)
-  if (hv_150_seen && hv_current_150_raw >= 1 && hv_current_150_raw <= 10241) {
+  // 5. Pack Current (0.1 A): verified 0x150 zero-offset = 5120 (0x1400), zeroed when contactors are open
+  if (hv_150_seen && contactors_closed && hv_current_150_raw >= 1 && hv_current_150_raw <= 10241) {
     int32_t curr_dA = static_cast<int32_t>(hv_current_150_raw) - HV_CURR_150_OFFSET_DA;
     datalayer_battery->status.current_dA = static_cast<int16_t>(curr_dA);
   } else {
@@ -518,25 +592,17 @@ void Fiat500eBattery::update_values() {
        static_cast<int32_t>(datalayer_battery->status.current_dA)) /
       100;
 
-  // 6. Power Limits (W): prefer 0x305 (500 W/bit); fallback to 0x2C6 current limits * pack voltage
-  uint32_t p_discharge = 0;
-  uint32_t p_charge = 0;
-  if (limits_305_seen) {
-    p_discharge = (limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
-    p_charge = (limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
+  // 6. Power Limits (W): prefer 0x305 (500 W/bit), fallback to 0x2C6 current limits * pack voltage
+  uint32_t p_dis_W = (limits_305_seen && limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
+  uint32_t p_chg_W = (limits_305_seen && limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
+  if (p_dis_W == 0 && curr_lim_2c6_dA[0] > 0 && curr_lim_2c6_dA[0] < 4095) {
+    p_dis_W = (static_cast<uint32_t>(curr_lim_2c6_dA[0]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) / 100UL;
   }
-  if (p_discharge == 0 && curr_lim_2c6_dA[0] > 0 && curr_lim_2c6_dA[0] < 2047) {
-    p_discharge =
-        (static_cast<uint32_t>(curr_lim_2c6_dA[0]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
-        100UL;
+  if (p_chg_W == 0 && curr_lim_2c6_dA[1] > 0 && curr_lim_2c6_dA[1] < 4095) {
+    p_chg_W = (static_cast<uint32_t>(curr_lim_2c6_dA[1]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) / 100UL;
   }
-  if (p_charge == 0 && curr_lim_2c6_dA[1] > 0 && curr_lim_2c6_dA[1] < 2560) {
-    p_charge =
-        (static_cast<uint32_t>(curr_lim_2c6_dA[1]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
-        100UL;
-  }
-  datalayer_battery->status.max_discharge_power_W = p_discharge;
-  datalayer_battery->status.max_charge_power_W = p_charge;
+  datalayer_battery->status.max_discharge_power_W = p_dis_W;
+  datalayer_battery->status.max_charge_power_W = p_chg_W;
 
   // 7. Temperatures (0.1 degC): verified 0x307 = raw - 40 degC
   int8_t tmin = 127;
@@ -558,11 +624,18 @@ void Fiat500eBattery::update_values() {
     datalayer_battery->status.temperature_min_dC = 200;
     datalayer_battery->status.temperature_max_dC = 200;
   }
+
+  // 8. Raise / clear EVENT_HVIL_FAILURE (P0A0A / P0A0C / P0A0D) just like ECMP-V2!
+  if (has_hvil_dtc) {
+    set_event(EVENT_HVIL_FAILURE, 1);
+  } else {
+    clear_event(EVENT_HVIL_FAILURE);
+  }
 }
 
 String Fiat500eBattery::get_uds_info_html() {
   String content;
-  content.reserve(2600);
+  content.reserve(2800);
 
   content += "<h3>Fiat 500e (2020+) BPCM Status [" + String(BUILD_TAG) + "]</h3>";
 
@@ -583,22 +656,27 @@ String Fiat500eBattery::get_uds_info_html() {
   }
   content += "</h4>";
 
-  uint8_t cont_seq = (hv_state_150 >> 3) & 0x03;
   content += "<h4>BPCM Physical Contactor State (0x150): ";
-  if (cont_seq == 1) {
+  if (hv_state_150 == BPCM_CONT_OPEN_IDLE) {
     content += "OPEN / IDLE (0x08)";
-  } else if (cont_seq == 3) {
-    content += "PRECHARGING (0x18)";
-  } else if (cont_seq == 2) {
-    content += "CLOSED / ACTIVE (0x10)";
   } else {
-    content += "Raw=0x" + String(hv_state_150, HEX);
+    content += "0x" + String(hv_state_150, HEX);
   }
   content += " | Closed: " + String(contactors_closed ? "YES" : "NO") + "</h4>";
 
+  if (has_hvil_dtc) {
+    content += "<h4><b>FAULT: HVIL Interlock Open (P0A0A / P0A0C)! Close HVIL loop to enable contactors.</b></h4>";
+  }
+  if (has_crash_or_weld_dtc) {
+    content += "<h4><b>WARNING: Crash or Contactor Weld DTC active!</b></h4>";
+  }
+  if (has_iso_dtc) {
+    content += "<h4><b>WARNING: HV Isolation Fault DTC active!</b></h4>";
+  }
+
   float v150 = (hv_voltage_150_raw <= 3310) ? (hv_voltage_150_raw + 1800) / 10.0f : -1.0f;
   float i150 = (hv_current_150_raw >= 1 && hv_current_150_raw <= 10241)
-                   ? (static_cast<int32_t>(hv_current_150_raw) - 5121) / 10.0f
+                   ? (static_cast<int32_t>(hv_current_150_raw) - HV_CURR_150_OFFSET_DA) / 10.0f
                    : 0.0f;
   content += "<h4>0x150 HV Stack: " + String(v150, 1) + " V | " + String(i150, 1) + " A (Mode=" + String(hv_mode_150) +
              ", State=0x" + String(hv_state_150, HEX) + ")</h4>";
