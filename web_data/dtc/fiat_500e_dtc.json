@@ -15,6 +15,11 @@
     "l_dsc": "Battery Pack Control Module (BPCM) Internal Control Module Performance"
   },
   {
+    "dtc": "P0A0A",
+    "s_dsc": "HVIL Interlock Circuit Open",
+    "l_dsc": "High Voltage System Interlock Circuit (HVIL Loop Open / Unplugged)"
+  },
+  {
     "dtc": "P0A0C",
     "s_dsc": "HVIL Circuit Low",
     "l_dsc": "High Voltage Interlock Loop (HVIL) Circuit Low / Open"
