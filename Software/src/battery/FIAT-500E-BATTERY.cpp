@@ -141,7 +141,7 @@ void Fiat500eBattery::setup(void) {
   datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
   datalayer_battery->info.chemistry = battery_chemistry_enum::NMC;
 
-  datalayer.system.status.battery_allows_contactor_closing = true;
+  datalayer.system.status.battery_allows_contactor_closing = false;
 
   setup_uds(UDS_REQ_ID, UDS_RSP_ID);
 #if FIAT500E_POLL_CELL_DIDS
@@ -187,10 +187,8 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
 void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   if (rx_frame.ID == UDS_RSP_ID && rx_frame.DLC >= 2) {
     if ((rx_frame.data.u8[0] & 0xF0) == 0x10) {
-      // Short 12ms quiet window: enough for 1ms-STmin CFs to finish without starving 100ms Car-TX frames
       isotp_quiet_until_ms = millis() + 12;
     } else if ((rx_frame.data.u8[0] & 0xF0) == 0x20 && rx_frame.data.u8[0] == 0x21) {
-      // If 2-frame reply (like 0xA029), release quiet window as soon as CF1 arrives
       if (snoop_len == 0) {
         isotp_quiet_until_ms = 0;
       }
@@ -353,7 +351,9 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   }
 
   // --- Contactor Command State Machine ---
-  bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset || has_hvil_dtc;
+  bool want_open = (datalayer.system.status.system_status == FAULT) ||
+                   !datalayer.system.status.inverter_allows_contactor_closing || user_request_bms_reset ||
+                   has_hvil_dtc || has_crash_or_weld_dtc || has_iso_dtc;
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
       cmd_state = CMD_IDLE;
@@ -447,21 +447,21 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Initialize staggered true-period Car-TX deadlines on first run after 600ms boot listen
   if (next_tx_10ms == 0) {
     next_tx_10ms = currentMillis;
-    next_tx_20ms_a = currentMillis + 5;
-    next_tx_20ms_b = currentMillis + 15;
-    next_tx_100ms_a = currentMillis + 25;
-    next_tx_100ms_b = currentMillis + 45;
-    next_tx_100ms_c = currentMillis + 65;
-    next_tx_100ms_d = currentMillis + 85;
+    next_tx_20ms_a = currentMillis;
+    next_tx_20ms_b = currentMillis + 10;
+    next_tx_20ms_c = currentMillis + 10;
+    next_tx_100ms_a = currentMillis + 20;
+    next_tx_100ms_b = currentMillis + 40;
+    next_tx_100ms_c = currentMillis + 60;
+    next_tx_100ms_d = currentMillis + 80;
   }
 
   uint8_t sent_this_tick = 0;
   static constexpr uint8_t MAX_TX_PER_TICK = 4;
 
-  // 10 ms: 0x1D8 + 0x1D7
+  // 10 ms: 0x1D8 + 0x1D7 (2 frames)
   if (static_cast<long>(currentMillis - next_tx_10ms) >= 0) {
     next_tx_10ms = currentMillis + 10;
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
@@ -474,8 +474,33 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     sent_this_tick += 2;
   }
 
-  // 20 ms Group A: 0x340 (E2E) + 0x3FD (E2E) + 0x15A
-  if (sent_this_tick < MAX_TX_PER_TICK && static_cast<long>(currentMillis - next_tx_20ms_a) >= 0) {
+  // Run overdue 100 ms slots BEFORE 20 ms slots so slow frames NEVER starve
+  if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_a) >= 0) {
+    next_tx_100ms_a = currentMillis + 100;
+    transmit_can_frame(&TX_212);
+    transmit_can_frame(&TX_38C);
+    sent_this_tick += 2;
+  }
+  if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_b) >= 0) {
+    next_tx_100ms_b = currentMillis + 100;
+    transmit_can_frame(&TX_39E);
+    transmit_can_frame(&TX_3D1);
+    sent_this_tick += 2;
+  }
+  if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_c) >= 0) {
+    next_tx_100ms_c = currentMillis + 100;
+    transmit_can_frame(&TX_3E0);
+    transmit_can_frame(&TX_3EE);
+    sent_this_tick += 2;
+  }
+  if (sent_this_tick <= 3 && static_cast<long>(currentMillis - next_tx_100ms_d) >= 0) {
+    next_tx_100ms_d = currentMillis + 100;
+    transmit_can_frame(&TX_5A8);
+    sent_this_tick += 1;
+  }
+
+  // 20 ms pairs (2 frames each; up to 4 frames total per tick)
+  if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_a) >= 0) {
     next_tx_20ms_a = currentMillis + 20;
     counter_340 = (counter_340 + 1) & 0x0F;
     apply_e2e_340(counter_340);
@@ -483,43 +508,21 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     counter_3fd = (counter_3fd + 1) & 0x0F;
     apply_e2e_3fd(counter_3fd);
     transmit_can_frame(&TX_3FD);
-    transmit_can_frame(&TX_15A);
-    sent_this_tick += 3;
+    sent_this_tick += 2;
   }
-
-  // 20 ms Group B: 0x3D2 (E2E) + 0x0B4 + 0x108
-  if (sent_this_tick < MAX_TX_PER_TICK && static_cast<long>(currentMillis - next_tx_20ms_b) >= 0) {
+  if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_b) >= 0) {
     next_tx_20ms_b = currentMillis + 20;
     counter_3d2 = (counter_3d2 + 1) & 0x0F;
     apply_e2e_3d2(counter_3d2);
     transmit_can_frame(&TX_3D2);
+    transmit_can_frame(&TX_15A);
+    sent_this_tick += 2;
+  }
+  if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_c) >= 0) {
+    next_tx_20ms_c = currentMillis + 20;
     transmit_can_frame(&TX_0B4);
     transmit_can_frame(&TX_108);
-    sent_this_tick += 3;
-  }
-
-  // 100 ms staggered slow frames (never skipped by ISO-TP quiet window!)
-  if (sent_this_tick < MAX_TX_PER_TICK && static_cast<long>(currentMillis - next_tx_100ms_a) >= 0) {
-    next_tx_100ms_a = currentMillis + 100;
-    transmit_can_frame(&TX_212);
-    transmit_can_frame(&TX_38C);
     sent_this_tick += 2;
-  }
-  if (sent_this_tick < MAX_TX_PER_TICK && static_cast<long>(currentMillis - next_tx_100ms_b) >= 0) {
-    next_tx_100ms_b = currentMillis + 100;
-    transmit_can_frame(&TX_39E);
-    transmit_can_frame(&TX_3D1);
-    sent_this_tick += 2;
-  }
-  if (sent_this_tick < MAX_TX_PER_TICK && static_cast<long>(currentMillis - next_tx_100ms_c) >= 0) {
-    next_tx_100ms_c = currentMillis + 100;
-    transmit_can_frame(&TX_3E0);
-    transmit_can_frame(&TX_3EE);
-    sent_this_tick += 2;
-  }
-  if (sent_this_tick < MAX_TX_PER_TICK && static_cast<long>(currentMillis - next_tx_100ms_d) >= 0) {
-    next_tx_100ms_d = currentMillis + 100;
-    transmit_can_frame(&TX_5A8);
   }
 #endif
 }
@@ -597,18 +600,27 @@ void Fiat500eBattery::update_values() {
        static_cast<int32_t>(datalayer_battery->status.current_dA)) /
       100;
 
-  uint32_t p_dis_W = (limits_305_seen && limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
-  uint32_t p_chg_W = (limits_305_seen && limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
-  if (p_dis_W == 0 && curr_lim_2c6_dA[0] > 0 && curr_lim_2c6_dA[0] < 4095) {
-    p_dis_W =
-        (static_cast<uint32_t>(curr_lim_2c6_dA[0]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) / 100UL;
+  if (!contactors_closed) {
+    datalayer_battery->status.max_discharge_power_W = 0;
+    datalayer_battery->status.max_charge_power_W = 0;
+  } else {
+    uint32_t p_dis_W =
+        (limits_305_seen && limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
+    uint32_t p_chg_W =
+        (limits_305_seen && limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
+    if (p_dis_W == 0 && curr_lim_2c6_dA[0] > 0 && curr_lim_2c6_dA[0] < 4095) {
+      p_dis_W = (static_cast<uint32_t>(curr_lim_2c6_dA[0]) *
+                 static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
+                100UL;
+    }
+    if (p_chg_W == 0 && curr_lim_2c6_dA[1] > 0 && curr_lim_2c6_dA[1] < 4095) {
+      p_chg_W = (static_cast<uint32_t>(curr_lim_2c6_dA[1]) *
+                 static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
+                100UL;
+    }
+    datalayer_battery->status.max_discharge_power_W = p_dis_W;
+    datalayer_battery->status.max_charge_power_W = p_chg_W;
   }
-  if (p_chg_W == 0 && curr_lim_2c6_dA[1] > 0 && curr_lim_2c6_dA[1] < 4095) {
-    p_chg_W =
-        (static_cast<uint32_t>(curr_lim_2c6_dA[1]) * static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) / 100UL;
-  }
-  datalayer_battery->status.max_discharge_power_W = p_dis_W;
-  datalayer_battery->status.max_charge_power_W = p_chg_W;
 
   int8_t tmin = 127;
   int8_t tmax = -40;
@@ -629,6 +641,9 @@ void Fiat500eBattery::update_values() {
     datalayer_battery->status.temperature_min_dC = 200;
     datalayer_battery->status.temperature_max_dC = 200;
   }
+
+  datalayer.system.status.battery_allows_contactor_closing =
+      contactors_closed && !has_hvil_dtc && !has_crash_or_weld_dtc && !has_iso_dtc;
 
   if (has_hvil_dtc) {
     set_event(EVENT_HVIL_FAILURE, 1);
