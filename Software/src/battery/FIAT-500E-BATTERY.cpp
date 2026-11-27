@@ -29,12 +29,15 @@ uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   return static_cast<uint8_t>(crc ^ 0xFF);
 }
 
-void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_b1_lo2, bool flag1_b2, bool flag2_b3, uint8_t state_b2_hi3,
-                                        uint8_t counter) {
-  TX_1D8.data.u8[1] = static_cast<uint8_t>((cmd_b1_lo2 & 0x03) | (flag1_b2 ? 0x04 : 0x00) | (flag2_b3 ? 0x08 : 0x00));
+void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_b1, uint8_t state_b2_hi3, uint8_t counter) {
+  TX_1D8.data.u8[0] = 0xFF;
+  TX_1D8.data.u8[1] = cmd_b1;
   TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
+  TX_1D8.data.u8[3] = 0xFF;
+  TX_1D8.data.u8[4] = 0xFF;
   TX_1D8.data.u8[5] = static_cast<uint8_t>((TX_1D8.data.u8[5] & 0x0F) | ((counter & 0x0F) << 4));
   TX_1D8.data.u8[6] = crc8_sae_j1850(TX_1D8.data.u8, 6);
+  TX_1D8.data.u8[7] = 0xFF;
 }
 
 void Fiat500eBattery::apply_e2e_340(uint8_t counter) {
@@ -335,7 +338,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
       previousMillis100 = currentMillis;
       counter_1d8 = (counter_1d8 + 1) & 0x0F;
-      pack_and_sign_1d8(1, false, false, 0, counter_1d8);
+      pack_and_sign_1d8(0x01, 0, counter_1d8);
       transmit_can_frame(&TX_1D8);
     }
     return;
@@ -348,7 +351,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // --- Contactor Command State Machine (bench testing enabled) ---
+  // --- Contactor Command State Machine ---
   bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset ||
                    has_hvil_dtc || has_crash_or_weld_dtc || has_iso_dtc;
   if (want_open) {
@@ -463,9 +466,9 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     next_tx_10ms = currentMillis + 10;
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-    uint8_t cmd_val = req_close ? 3 : 1;
+    uint8_t cmd_b1 = req_close ? 0x03 : 0x01;
     uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
-    pack_and_sign_1d8(cmd_val, false, false, veh_st, counter_1d8);
+    pack_and_sign_1d8(cmd_b1, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
     transmit_can_frame(&TX_1D7);
     sent_this_tick += 2;
@@ -517,7 +520,9 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   }
   if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_c) >= 0) {
     next_tx_20ms_c = currentMillis + 20;
+#if FIAT500E_SEND_0B4
     transmit_can_frame(&TX_0B4);
+#endif
     transmit_can_frame(&TX_108);
     sent_this_tick += 2;
   }

@@ -11,6 +11,9 @@
 #define FIAT500E_SIMULATE_VEHICLE 1
 #define FIAT500E_POLL_CELL_DIDS 0
 
+// Set to 0 on bench to prevent inadvertent crash assertion (clears U148600)
+#define FIAT500E_SEND_0B4 0
+
 class Fiat500eBattery : public UdsCanBattery {
  public:
   Fiat500eBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, CAN_Interface targetCan) : UdsCanBattery(targetCan) {
@@ -40,7 +43,7 @@ class Fiat500eBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  static constexpr const char* BUILD_TAG = "v1.2-uds";
+  static constexpr const char* BUILD_TAG = "v1.4-uds";
 
 #if FIAT500E_PACK_VARIANT == 1
   static const int NUMBER_OF_CELLS = 108;
@@ -62,7 +65,7 @@ class Fiat500eBattery : public UdsCanBattery {
   static const int MIN_CELL_VOLTAGE_MV = 3000;
   static const int MAX_CELL_DEVIATION_MV = 120;
 
-  // --- Verified Bus 1 BPCM TX IDs ---
+  // --- Bus 1 CAN IDs ---
   static const uint16_t ID_BPCM_0E0 = 0x0E0;
   static const uint16_t ID_BPCM_107 = 0x107;
   static const uint16_t ID_BPCM_HV_150 = 0x150;
@@ -123,12 +126,13 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t counter_3d2 = 0;
   uint8_t counter_3fd = 0;
 
-  // --- RX Frames: zero crash bit on 0x0B4, set valid run flags on 0x1D7/15A/3D1/5A8 ---
+  // --- RX Simulation Frames ---
   CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x01, 0x11, 0x01, 0x00}};
+  // TX_15A: Byte 0 = 0x02 (RUN Mode). Clears U148600 plausibility mismatch.
+  CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x02, 0x11, 0x01, 0x00}};
   CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0}};
+  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0xFF, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF}};
   CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0}};
   CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
   CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
@@ -138,6 +142,7 @@ class Fiat500eBattery : public UdsCanBattery {
   CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
   CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_3FD = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3FD, .data = {0}};
+  // TX_5A8: Valid HCP states in Bytes 0-2 + alive bit in Byte 7. Clears U059400 & U188500.
   CAN_frame TX_5A8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x5A8, .data = {0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01}};
 
   static constexpr CAN_frame UDS_DIAG_EXT = {
@@ -184,7 +189,7 @@ class Fiat500eBattery : public UdsCanBattery {
   bool temps_307_valid[5] = {false, false, false, false, false};
 
   static uint8_t crc8_sae_j1850(const uint8_t* data, uint8_t len);
-  void pack_and_sign_1d8(uint8_t cmd_b1_lo2, bool flag1_b2, bool flag2_b3, uint8_t state_b2_hi3, uint8_t counter);
+  void pack_and_sign_1d8(uint8_t cmd_b1, uint8_t state_b2_hi3, uint8_t counter);
   void apply_e2e_340(uint8_t counter);
   void apply_e2e_3d2(uint8_t counter);
   void apply_e2e_3fd(uint8_t counter);
