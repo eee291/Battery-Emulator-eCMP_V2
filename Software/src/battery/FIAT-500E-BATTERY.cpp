@@ -18,8 +18,6 @@ static void log_reset_step(String& log, const char* label, const CAN_frame& rx) 
   log += buf;
 }
 
-// Verified CAN E2E CRC-8 from Crc_CalculateCRC8 @ 0x80023C28 & live BPCM frames (0x150, 0x1D0):
-// SAE J1850 CRC-8: Poly = 0x1D (MSB-first), Init = 0xFF, XorOut = 0xFF, no DataID
 uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   uint8_t crc = 0xFF;
   for (uint8_t i = 0; i < len; i++) {
@@ -350,9 +348,8 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // --- Contactor Command State Machine ---
-  bool want_open = (datalayer.system.status.system_status == FAULT) ||
-                   !datalayer.system.status.inverter_allows_contactor_closing || user_request_bms_reset ||
+  // --- Contactor Command State Machine (bench testing enabled) ---
+  bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset ||
                    has_hvil_dtc || has_crash_or_weld_dtc || has_iso_dtc;
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
@@ -461,22 +458,20 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   uint8_t sent_this_tick = 0;
   static constexpr uint8_t MAX_TX_PER_TICK = 4;
 
-  // 10 ms: 0x1D8 + 0x1D7 (2 frames)
+  // 10 ms: 0x1D8 + 0x1D7
   if (static_cast<long>(currentMillis - next_tx_10ms) >= 0) {
     next_tx_10ms = currentMillis + 10;
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
     uint8_t cmd_val = req_close ? 3 : 1;
-    // Set flag1_b2 to true during closure request so Byte 1 has valid run state (0x07)
-    bool flag1 = req_close;
     uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
-    pack_and_sign_1d8(cmd_val, flag1, false, veh_st, counter_1d8);
+    pack_and_sign_1d8(cmd_val, false, false, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
     transmit_can_frame(&TX_1D7);
     sent_this_tick += 2;
   }
 
-  // Run overdue 100 ms slots BEFORE 20 ms slots so slow frames NEVER starve
+  // 100 ms slots checked before 20 ms to prevent starvation
   if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_a) >= 0) {
     next_tx_100ms_a = currentMillis + 100;
     transmit_can_frame(&TX_212);
@@ -501,7 +496,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     sent_this_tick += 1;
   }
 
-  // 20 ms pairs (2 frames each; up to 4 frames total per tick)
+  // 20 ms slots
   if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_a) >= 0) {
     next_tx_20ms_a = currentMillis + 20;
     counter_340 = (counter_340 + 1) & 0x0F;
