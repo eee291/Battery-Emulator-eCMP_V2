@@ -137,22 +137,20 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t counter_3fd = 0;
   uint32_t tx_close_req_count = 0;
 
-  // --- Bus 1 Vehicle RX frames (synchronized defaults matching runtime packing) ---
+  // --- Bus 1 Vehicle RX frames (safe baseline + verified 0x1D8 complement check) ---
   CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x02, 0x11, 0x01, 0x00}};
   CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  // TX_1D8 Byte 1 = 0x09 in Idle (cmd=1, check=1^3=2 -> (2<<2)|1 = 0x09 per 0x8008931C), 0x03 on Close
-  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x09, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // TX_1D8 Byte 1: 0x09 in Idle (cmd=1, check=1^3=2 -> (2<<2)|1 = 0x09 per 0x8008931C), 0x03 on Close
+  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0}};
-  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  // TX_340 (PIM1): Byte 0..2 = 0x01 (valid non-zero mode + Inverter Ready boolean at +2)
-  CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00}};
+  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0}};
+  CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
   CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
   CAN_frame TX_39E = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x39E, .data = {0}};
   CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00}};
-  // TX_3D2 (PIM2): signals 0xF7..0xFC unpacked @ 0x80043246; Bytes 2..3 = 9-bit (PackV - 175 = 0x00CE for 381V)
-  CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x01, 0x01, 0x00, 0xCE, 0x20, 0x01, 0x01, 0x00}};
+  CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00}};
   CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
   CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_3FD = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3FD, .data = {0}};

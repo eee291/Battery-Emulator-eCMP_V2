@@ -58,25 +58,12 @@ void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, 
 }
 
 void Fiat500eBattery::apply_e2e_340(uint8_t counter) {
-  // Validate_0x340_PIM1 @ 0x800856E8: +1 = mode u8, +2 = ready bool (!= 0 -> 1.0f)
-  TX_340.data.u8[0] = 0x01;
-  TX_340.data.u8[1] = 0x01;
-  TX_340.data.u8[2] = 0x01;
   TX_340.data.u8[6] = static_cast<uint8_t>((TX_340.data.u8[6] & 0x0F) | ((counter & 0x0F) << 4));
   TX_340.data.u8[7] = crc8_sae_j1850(TX_340.data.u8, 7);
 }
 
 void Fiat500eBattery::apply_e2e_3d2(uint8_t counter) {
-  // 0x80043246 unpacks signals 0xF7..0xFC; +2..+3 (0xFA) is 9-bit voltage (PackV - 175V, 0..511)
-  uint16_t pack_v = (hv_voltage_150_raw > 0) ? static_cast<uint16_t>((hv_voltage_150_raw + 1800) / 10) : 381;
-  uint16_t v9 = (pack_v > 175) ? static_cast<uint16_t>((pack_v - 175) & 0x01FF) : 206;
-  TX_3D2.data.u8[0] = 0x01;
-  TX_3D2.data.u8[1] = 0x01;
-  TX_3D2.data.u8[2] = static_cast<uint8_t>((v9 >> 8) & 0x01);
-  TX_3D2.data.u8[3] = static_cast<uint8_t>(v9 & 0xFF);
-  TX_3D2.data.u8[4] = 0x20;
-  TX_3D2.data.u8[5] = 0x01;
-  TX_3D2.data.u8[6] = static_cast<uint8_t>(0x01 | ((counter & 0x0F) << 4));
+  TX_3D2.data.u8[6] = static_cast<uint8_t>((TX_3D2.data.u8[6] & 0x0F) | ((counter & 0x0F) << 4));
   TX_3D2.data.u8[7] = crc8_sae_j1850(TX_3D2.data.u8, 7);
 }
 
@@ -388,7 +375,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
       previousMillis100 = currentMillis;
       counter_1d8 = (counter_1d8 + 1) & 0x0F;
-      pack_and_sign_1d8(1, 1, counter_1d8);
+      pack_and_sign_1d8(1, 0, counter_1d8);
       transmit_can_frame(&TX_1D8);
     }
     return;
@@ -521,16 +508,12 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
     // cmd_2bit = 3 -> 0x03 (Close), cmd_2bit = 1 -> 0x09 (Open/Idle with valid complement check)
     uint8_t cmd_2bit = req_close ? 3 : 1;
-    // Per 0x800C025E: [a13]#0x15D == 2 (0x40 in Byte 2) during active close/run
-    uint8_t veh_st = req_close ? 2 : 1;
+    uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
     if (req_close) {
       tx_close_req_count++;
     }
     pack_and_sign_1d8(cmd_2bit, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
-
-    TX_1D7.data.u8[0] = 0x40;
-    TX_1D7.data.u8[1] = req_close ? 0x04 : 0x00;
     transmit_can_frame(&TX_1D7);
   }
 
