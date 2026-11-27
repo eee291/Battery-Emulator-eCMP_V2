@@ -19,7 +19,7 @@
 // 0 = omit 0x0B4 (no timeout in Com_RxPduInfo), 1 = send 0x0B4 with crash bit = 0
 #define FIAT500E_SEND_0B4 0
 
-// 1 = send newly identified CanIf RX IDs (0x301 Handle 0x4C [timeout active], 0x5EE Handle 0x4B, 0x655 NM)
+// 1 = send CanIf RX IDs (0x301 Handle 0x4C [timeout active], 0x5EE Handle 0x4B, 0x655 NM)
 #define FIAT500E_SEND_EXTRA_IDS 1
 
 class Fiat500eBattery : public UdsCanBattery {
@@ -51,7 +51,7 @@ class Fiat500eBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  static constexpr const char* BUILD_TAG = "v1.6-uds";
+  static constexpr const char* BUILD_TAG = "v1.7-uds";
 
 #if FIAT500E_PACK_VARIANT == 1
   static const int NUMBER_OF_CELLS = 108;
@@ -137,19 +137,22 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t counter_3fd = 0;
   uint32_t tx_close_req_count = 0;
 
-  // --- Bus 1 Vehicle RX frames ---
+  // --- Bus 1 Vehicle RX frames (synchronized defaults matching runtime packing) ---
   CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x02, 0x11, 0x01, 0x00}};
   CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // TX_1D8 Byte 1 = 0x09 in Idle (cmd=1, check=1^3=2 -> (2<<2)|1 = 0x09 per 0x8008931C), 0x03 on Close
+  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x09, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0}};
-  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0}};
-  CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
+  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // TX_340 (PIM1): Byte 0..2 = 0x01 (valid non-zero mode + Inverter Ready boolean at +2)
+  CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00}};
   CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
   CAN_frame TX_39E = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x39E, .data = {0}};
   CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00}};
-  CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00}};
+  // TX_3D2 (PIM2): signals 0xF7..0xFC unpacked @ 0x80043246; Bytes 2..3 = 9-bit (PackV - 175 = 0x00CE for 381V)
+  CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x01, 0x01, 0x00, 0xCE, 0x20, 0x01, 0x01, 0x00}};
   CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
   CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_3FD = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3FD, .data = {0}};
@@ -208,7 +211,7 @@ class Fiat500eBattery : public UdsCanBattery {
   bool temps_307_valid[5] = {false, false, false, false, false};
 
   static uint8_t crc8_sae_j1850(const uint8_t* data, uint8_t len);
-  void pack_and_sign_1d8(uint8_t cmd_b1, uint8_t state_b2_hi3, uint8_t counter);
+  void pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, uint8_t counter);
   void apply_e2e_340(uint8_t counter);
   void apply_e2e_3d2(uint8_t counter);
   void apply_e2e_3fd(uint8_t counter);

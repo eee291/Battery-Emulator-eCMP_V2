@@ -11,7 +11,6 @@ static inline uint16_t be16(const uint8_t* d, uint8_t i) {
 static inline bool timer_due(unsigned long now, unsigned long& next_ms, unsigned long period_ms) {
   if (static_cast<long>(now - next_ms) >= 0) {
     next_ms += period_ms;
-    // Catch up cleanly without bursting back-to-back frames if loop stalled
     if (static_cast<long>(now - next_ms) >= static_cast<long>(period_ms)) {
       next_ms = now + period_ms;
     }
@@ -44,7 +43,10 @@ uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   return static_cast<uint8_t>(crc ^ 0xFF);
 }
 
-void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_b1, uint8_t state_b2_hi3, uint8_t counter) {
+void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, uint8_t counter) {
+  // Per 0x8008931C: bits [1:0] = cmd, bits [3:2] = (cmd ^ 3) complement check
+  // cmd=1 (Idle/Open) -> 0x09; cmd=3 (Close) -> 0x03
+  uint8_t cmd_b1 = static_cast<uint8_t>((cmd_2bit & 0x03) | (((cmd_2bit ^ 0x03) & 0x03) << 2));
   TX_1D8.data.u8[0] = 0x00;
   TX_1D8.data.u8[1] = cmd_b1;
   TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
@@ -56,12 +58,25 @@ void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_b1, uint8_t state_b2_hi3, ui
 }
 
 void Fiat500eBattery::apply_e2e_340(uint8_t counter) {
+  // Validate_0x340_PIM1 @ 0x800856E8: +1 = mode u8, +2 = ready bool (!= 0 -> 1.0f)
+  TX_340.data.u8[0] = 0x01;
+  TX_340.data.u8[1] = 0x01;
+  TX_340.data.u8[2] = 0x01;
   TX_340.data.u8[6] = static_cast<uint8_t>((TX_340.data.u8[6] & 0x0F) | ((counter & 0x0F) << 4));
   TX_340.data.u8[7] = crc8_sae_j1850(TX_340.data.u8, 7);
 }
 
 void Fiat500eBattery::apply_e2e_3d2(uint8_t counter) {
-  TX_3D2.data.u8[6] = static_cast<uint8_t>((TX_3D2.data.u8[6] & 0x0F) | ((counter & 0x0F) << 4));
+  // 0x80043246 unpacks signals 0xF7..0xFC; +2..+3 (0xFA) is 9-bit voltage (PackV - 175V, 0..511)
+  uint16_t pack_v = (hv_voltage_150_raw > 0) ? static_cast<uint16_t>((hv_voltage_150_raw + 1800) / 10) : 381;
+  uint16_t v9 = (pack_v > 175) ? static_cast<uint16_t>((pack_v - 175) & 0x01FF) : 206;
+  TX_3D2.data.u8[0] = 0x01;
+  TX_3D2.data.u8[1] = 0x01;
+  TX_3D2.data.u8[2] = static_cast<uint8_t>((v9 >> 8) & 0x01);
+  TX_3D2.data.u8[3] = static_cast<uint8_t>(v9 & 0xFF);
+  TX_3D2.data.u8[4] = 0x20;
+  TX_3D2.data.u8[5] = 0x01;
+  TX_3D2.data.u8[6] = static_cast<uint8_t>(0x01 | ((counter & 0x0F) << 4));
   TX_3D2.data.u8[7] = crc8_sae_j1850(TX_3D2.data.u8, 7);
 }
 
@@ -136,7 +151,8 @@ void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
       uint16_t code16 = static_cast<uint16_t>((static_cast<uint16_t>(snoop_buf[i]) << 8) | snoop_buf[i + 1]);
       uint8_t st = snoop_buf[i + 3];
       if ((st & 0x09) != 0) {
-        if (code16 == 0x0A0A || code16 == 0x0A0C || code16 == 0x0A0D)
+        if (code16 == 0x0A0A || code16 == 0x0A0C || code16 == 0x0A0D ||
+            (code16 >= 0x1AE2 && code16 <= 0x1AE4) || (code16 >= 0x1E73 && code16 <= 0x1E76))
           hvil = true;
         if (code16 == 0x167B || code16 == 0xA73C || code16 == 0x9CE9 || code16 == 0x0AA1 || code16 == 0x0AA4 ||
             code16 == 0x0A95)
@@ -307,7 +323,6 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (user_request_bms_reset && rx_frame.DLC >= 2) {
         uint8_t sid = rx_frame.data.u8[1];
-        // Handle NRC 0x78 (Response Pending) patiently while NVM erases
         if (sid == 0x7F && rx_frame.DLC >= 4 && rx_frame.data.u8[3] == 0x78) {
           bms_reset_step_ticks = 0;
           return;
@@ -373,7 +388,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
       previousMillis100 = currentMillis;
       counter_1d8 = (counter_1d8 + 1) & 0x0F;
-      pack_and_sign_1d8(0x01, 0, counter_1d8);
+      pack_and_sign_1d8(1, 1, counter_1d8);
       transmit_can_frame(&TX_1D8);
     }
     return;
@@ -444,7 +459,6 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   }
 
   // --- 250 ms BMS Safe Clear + Soft Reset State Machine (10 03 -> 14 FF FF FF -> 11 03) ---
-  // Forces 0x1D8 = IDLE and 0x15A = ACC/IGN-ON during clear to satisfy UDS 0x14 preconditions.
   if (user_request_bms_reset && (currentMillis - previousMillis250 >= INTERVAL_250_MS)) {
     previousMillis250 = currentMillis;
     bms_reset_step_ticks++;
@@ -501,17 +515,22 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     next_tx_500ms_nm = currentMillis + 50;
   }
 
-  // Priority 1 — 10 ms: 0x1D8 (E2E) + 0x1D7 (never paused or starved!)
+  // Priority 1 — 10 ms: 0x1D8 (E2E) + 0x1D7
   if (timer_due(currentMillis, next_tx_10ms, 10)) {
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-    uint8_t cmd_b1 = req_close ? 0x03 : 0x01;
-    uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
+    // cmd_2bit = 3 -> 0x03 (Close), cmd_2bit = 1 -> 0x09 (Open/Idle with valid complement check)
+    uint8_t cmd_2bit = req_close ? 3 : 1;
+    // Per 0x800C025E: [a13]#0x15D == 2 (0x40 in Byte 2) during active close/run
+    uint8_t veh_st = req_close ? 2 : 1;
     if (req_close) {
       tx_close_req_count++;
     }
-    pack_and_sign_1d8(cmd_b1, veh_st, counter_1d8);
+    pack_and_sign_1d8(cmd_2bit, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
+
+    TX_1D7.data.u8[0] = 0x40;
+    TX_1D7.data.u8[1] = req_close ? 0x04 : 0x00;
     transmit_can_frame(&TX_1D7);
   }
 
@@ -530,7 +549,6 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     counter_3d2 = (counter_3d2 + 1) & 0x0F;
     apply_e2e_3d2(counter_3d2);
     transmit_can_frame(&TX_3D2);
-    // Drop to ACC (0x01) during BMS reset/clear sequence, RUN (0x02) otherwise
     TX_15A.data.u8[0] = user_request_bms_reset ? 0x01 : 0x02;
     transmit_can_frame(&TX_15A);
   }
@@ -546,7 +564,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
 #endif
   }
 
-  // Priority 4 — 100 ms slots (staggered to avoid TX FIFO bursts)
+  // Priority 4 — 100 ms slots
   if (timer_due(currentMillis, next_tx_100ms_a, 100)) {
     transmit_can_frame(&TX_212);
     transmit_can_frame(&TX_38C);
