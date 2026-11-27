@@ -467,8 +467,10 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
     uint8_t cmd_val = req_close ? 3 : 1;
+    // Set flag1_b2 to true during closure request so Byte 1 has valid run state (0x07)
+    bool flag1 = req_close;
     uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
-    pack_and_sign_1d8(cmd_val, false, false, veh_st, counter_1d8);
+    pack_and_sign_1d8(cmd_val, flag1, false, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
     transmit_can_frame(&TX_1D7);
     sent_this_tick += 2;

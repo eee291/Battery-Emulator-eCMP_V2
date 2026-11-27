@@ -3,30 +3,12 @@
 
 // ============================================================================
 // Fiat 500e (2020+, Type 332) HV Battery (BPCM/BDU P/N 52196850 / 52190302)
-// ----------------------------------------------------------------------------
-// Architecture modelled on ECMP-V2-BATTERY (UdsCanBattery):
-//   - 0x150 HV Stack(0x8009F8A0): I = (raw - 5120)*0.1 A, V = raw*0.1 + 180.0 V
-//                                 State (B5[4:0]): 0x08 = Open / Idle
-//   - 0x220 LiveCell(0x800A92B0): 3x 13-bit mV (min / max / avg)
-//   - 0x2C6 CurrLim (0x80090FB8): 2x 12-bit 0.1 A/bit
-//   - 0x305 PwrLim  (0x800A40F0): 6x u8 * 500 W (0..125 kW)
-//   - 0x306 SOC/SOH (0x800AE638): SOC_Fine=raw*100/4095%, B2=raw*0.2+50%
-//   - 0x307 Temps   (0x800A02C0): 5x u8 - 40 degC (-40..+214, 0xFF=SNA)
-//   - 0x356 Cutoffs (0x800A4270): Cutoff CellV = raw+1500 mV, PackV = raw+175 V
-//   - E2E CRC-8     (0x80023C28): SAE J1850 poly 0x1D, init 0xFF, xorout 0xFF
-//   - UDS 0x7E7/7EF: 0xA029 (7B SOH B0*100/255%, Ah B3..6), 0xA100..8 (24B 1mV)
 // ============================================================================
 
 #include "UdsCanBattery.h"
 
-// 0 = 96S2P (42 kWh, ~408V max), 1 = 108S1P (~459V max), 2 = 96S1P (23.8 kWh)
 #define FIAT500E_PACK_VARIANT 0
-
-// Enable bench vehicle keep-alive / contactor-enable TX scheduler
 #define FIAT500E_SIMULATE_VEHICLE 1
-
-// 0 = 1-PID safe mode (0xA029 SOH -> triggers background 19 02 DTC scan cleanly)
-// 1 = also poll 24-byte per-cell DIDs (0xA100..0xA107/8)
 #define FIAT500E_POLL_CELL_DIDS 0
 
 class Fiat500eBattery : public UdsCanBattery {
@@ -58,7 +40,7 @@ class Fiat500eBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  static constexpr const char* BUILD_TAG = "v1.0-uds";
+  static constexpr const char* BUILD_TAG = "v1.1-uds";
 
 #if FIAT500E_PACK_VARIANT == 1
   static const int NUMBER_OF_CELLS = 108;
@@ -105,15 +87,13 @@ class Fiat500eBattery : public UdsCanBattery {
   static const uint16_t ID_BPCM_3ED = 0x3ED;
   static const uint16_t ID_BPCM_NM_63F = 0x63F;
 
-  // --- Verified 11-bit BPCM UDS IDs (CanIf @ 0x0E6CB8 / 0x0ECAB0) ---
   static const uint16_t UDS_REQ_ID = 0x7E7;
   static const uint16_t UDS_RSP_ID = 0x7EF;
 
-  // --- Exact Firmware Constants ---
-  static const uint16_t SOC_FINE_FULL_SCALE = 4095;    // 0x800AE638: 0.02442 %/bit
-  static const int32_t HV_CURR_150_OFFSET_DA = 5120;   // 0x1400 = 0.0 A (verified live)
-  static const uint16_t HV_VOLT_150_OFFSET_DV = 1800;  // 0x8009F8A0: 0.1 V/bit, +180.0 V
-  static const uint8_t BPCM_CONT_OPEN_IDLE = 0x08;     // 0x150 State: Open / Idle
+  static const uint16_t SOC_FINE_FULL_SCALE = 4095;
+  static const int32_t HV_CURR_150_OFFSET_DA = 5120;
+  static const uint16_t HV_VOLT_150_OFFSET_DV = 1800;
+  static const uint8_t BPCM_CONT_OPEN_IDLE = 0x08;
 
   enum ContactorCmdState : uint8_t {
     CMD_IDLE = 0,
@@ -127,7 +107,6 @@ class Fiat500eBattery : public UdsCanBattery {
   unsigned long closed_confirmed_ms = 0;
   unsigned long first_rx_ms = 0;
 
-  // Starvation-free Car-TX deadline timers
   unsigned long next_tx_10ms = 0;
   unsigned long next_tx_20ms_a = 0;
   unsigned long next_tx_20ms_b = 0;
@@ -144,25 +123,24 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t counter_3d2 = 0;
   uint8_t counter_3fd = 0;
 
-  // --- Verified Bus 1 Vehicle RX frames (with valid HCP & powertrain states from firmware audit) ---
+  // --- RX Frames with HCP-valid states to clear U0594, U1885, U1486 ---
   CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0}};
+  CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x01, 0x11, 0x01, 0x00}};
-  CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0}};
   CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0}};
   CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
   CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
   CAN_frame TX_39E = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x39E, .data = {0}};
-  CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
+  CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00}};
   CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00}};
   CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
   CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_3FD = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3FD, .data = {0}};
-  // TX_5A8: Byte 7 bit 0 = 0x01 (HCP Alive / Valid bit expected by rx#129 to prevent U059400 & U188500!)
-  CAN_frame TX_5A8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x5A8, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
+  // TX_5A8: Valid HCP operating states on Bytes 0-2 + alive bit on Byte 7
+  CAN_frame TX_5A8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x5A8, .data = {0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01}};
 
-  // --- UDS Soft Reset Frames (0x7E7 -> 0x7EF, padded to DLC=8 per CanIf) ---
   static constexpr CAN_frame UDS_DIAG_EXT = {
       .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x02, 0x10, 0x03, 0, 0, 0, 0, 0}};
   static constexpr CAN_frame UDS_ECU_RESET_SOFT = {
@@ -173,7 +151,6 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t bms_reset_ticks = 0;
   String reset_log = "Not run yet";
 
-  // --- Background 0x7EF DTC Snooping (HVIL / Crash / Isolation event flags) ---
   uint8_t snoop_buf[128] = {0};
   uint16_t snoop_len = 0;
   uint16_t snoop_idx = 0;
@@ -181,7 +158,6 @@ class Fiat500eBattery : public UdsCanBattery {
   bool has_crash_or_weld_dtc = false;
   bool has_iso_dtc = false;
 
-  // --- Decoded BPCM telemetry ---
   uint16_t cellvoltages_mV[MAX_CELLS_SUPPORTED] = {0};
   uint16_t soc_fine_raw = 0;
   uint8_t soc_coarse_raw = 0;
