@@ -1,63 +1,63 @@
 [
   {
     "dtc": "P0562",
-    "s_dsc": "12V Supply Voltage Low",
-    "l_dsc": "System 12V Supply Voltage Below Threshold"
+    "s_dsc": "System Voltage Low",
+    "l_dsc": "12V System Supply Voltage Low"
   },
   {
     "dtc": "P0563",
-    "s_dsc": "12V Supply Voltage High",
-    "l_dsc": "System 12V Supply Voltage Above Threshold"
+    "s_dsc": "System Voltage High",
+    "l_dsc": "12V System Supply Voltage High"
   },
   {
     "dtc": "P0607",
-    "s_dsc": "BPCM Internal Control Module Performance",
+    "s_dsc": "Control Module Performance",
     "l_dsc": "Battery Pack Control Module (BPCM) Internal Control Module Performance"
   },
   {
     "dtc": "P0A0A",
-    "s_dsc": "HVIL Interlock Circuit Open",
-    "l_dsc": "High Voltage System Interlock Circuit (HVIL Loop Open / Unplugged)"
+    "s_dsc": "HVIL Interlock Circuit",
+    "l_dsc": "High Voltage System Interlock Circuit (HVIL Open / Fault)"
   },
   {
     "dtc": "P0A0C",
     "s_dsc": "HVIL Circuit Low",
-    "l_dsc": "High Voltage Interlock Loop (HVIL) Circuit Low / Open"
+    "l_dsc": "High Voltage System Interlock Circuit Low"
   },
   {
     "dtc": "P0A0D",
     "s_dsc": "HVIL Circuit High",
-    "l_dsc": "High Voltage Interlock Loop (HVIL) Circuit High / Shorted to Battery"
+    "l_dsc": "High Voltage System Interlock Circuit High"
   },
   {
     "dtc": "P0A7F",
     "s_dsc": "HV Battery Pack Deterioration",
-    "l_dsc": "Hybrid/EV Battery Pack Deterioration (SOH Below Threshold)"
+    "l_dsc": "Hybrid/EV Battery Pack Deterioration"
   },
   {
     "dtc": "P0A95",
-    "s_dsc": "High Voltage Fuse Open",
-    "l_dsc": "High Voltage Battery Pack Main Fuse / Pyrofuse Open"
+    "s_dsc": "High Voltage Fuse",
+    "l_dsc": "High Voltage Fuse Open / Fault"
   },
   {
     "dtc": "P0A9C",
-    "s_dsc": "Battery Temperature Sensor A Circuit",
-    "l_dsc": "Hybrid/EV Battery Temperature Sensor A Circuit Performance / Range"
+    "s_dsc": "Battery Temp Sensor A Range/Perf",
+    "l_dsc": "Hybrid/EV Battery Temperature Sensor A Range/Performance"
   },
   {
     "dtc": "P0A9D",
-    "s_dsc": "Battery Temperature Sensor A Circuit Low",
+    "s_dsc": "Battery Temp Sensor A Circuit Low",
     "l_dsc": "Hybrid/EV Battery Temperature Sensor A Circuit Low"
   },
   {
     "dtc": "P0A9E",
-    "s_dsc": "Battery Temperature Sensor A Circuit High",
+    "s_dsc": "Battery Temp Sensor A Circuit High",
     "l_dsc": "Hybrid/EV Battery Temperature Sensor A Circuit High"
   },
   {
     "dtc": "P0AA1",
     "s_dsc": "Positive Contactor Stuck Closed",
-    "l_dsc": "Hybrid/EV Battery Positive Contactor Circuit Stuck Closed (Welded)"
+    "l_dsc": "Hybrid/EV Battery Positive Contactor Circuit Stuck Closed"
   },
   {
     "dtc": "P0AA2",
@@ -67,7 +67,7 @@
   {
     "dtc": "P0AA4",
     "s_dsc": "Negative Contactor Stuck Closed",
-    "l_dsc": "Hybrid/EV Battery Negative Contactor Circuit Stuck Closed (Welded)"
+    "l_dsc": "Hybrid/EV Battery Negative Contactor Circuit Stuck Closed"
   },
   {
     "dtc": "P0AA5",
@@ -77,7 +77,7 @@
   {
     "dtc": "P0AA6",
     "s_dsc": "HV Battery Isolation Fault",
-    "l_dsc": "Hybrid/EV Battery Voltage System Isolation Fault (Leak to Ground)"
+    "l_dsc": "Hybrid/EV Battery Voltage System Isolation Fault"
   },
   {
     "dtc": "P0AA7",
@@ -91,7 +91,7 @@
   },
   {
     "dtc": "P0ABB",
-    "s_dsc": "Pack Voltage Sense A Range/Performance",
+    "s_dsc": "Pack Voltage Sense A Range/Perf",
     "l_dsc": "Hybrid/EV Battery Pack Voltage Sense A Circuit Range/Performance"
   },
   {
@@ -106,353 +106,353 @@
   },
   {
     "dtc": "P0AC0",
-    "s_dsc": "Battery Current Sensor A Circuit",
-    "l_dsc": "Hybrid/EV Battery Current Sensor A Circuit"
+    "s_dsc": "Battery Current Sensor A Range/Perf",
+    "l_dsc": "Hybrid/EV Battery Pack Current Sensor A Circuit Range/Performance"
   },
   {
     "dtc": "P0AC1",
     "s_dsc": "Battery Current Sensor A Circuit Low",
-    "l_dsc": "Hybrid/EV Battery Current Sensor A Circuit Low"
+    "l_dsc": "Hybrid/EV Battery Pack Current Sensor A Circuit Low"
   },
   {
     "dtc": "P0AC2",
     "s_dsc": "Battery Current Sensor A Circuit High",
-    "l_dsc": "Hybrid/EV Battery Current Sensor A Circuit High"
+    "l_dsc": "Hybrid/EV Battery Pack Current Sensor A Circuit High"
   },
   {
     "dtc": "P0AD9",
-    "s_dsc": "Positive Contactor Control Circuit",
-    "l_dsc": "Hybrid/EV Battery Positive Contactor Control Circuit / Open"
+    "s_dsc": "Positive Contactor Control Open",
+    "l_dsc": "Hybrid/EV Battery Positive Contactor Control Circuit/Open"
   },
   {
     "dtc": "P0ADB",
-    "s_dsc": "Positive Contactor Control Circuit Low",
+    "s_dsc": "Positive Contactor Control Low",
     "l_dsc": "Hybrid/EV Battery Positive Contactor Control Circuit Low"
   },
   {
     "dtc": "P0ADC",
-    "s_dsc": "Positive Contactor Control Circuit High",
+    "s_dsc": "Positive Contactor Control High",
     "l_dsc": "Hybrid/EV Battery Positive Contactor Control Circuit High"
   },
   {
     "dtc": "P0ADD",
-    "s_dsc": "Negative Contactor Control Circuit",
-    "l_dsc": "Hybrid/EV Battery Negative Contactor Control Circuit / Open"
+    "s_dsc": "Negative Contactor Control Open",
+    "l_dsc": "Hybrid/EV Battery Negative Contactor Control Circuit/Open"
   },
   {
     "dtc": "P0ADF",
-    "s_dsc": "Negative Contactor Control Circuit Low",
+    "s_dsc": "Negative Contactor Control Low",
     "l_dsc": "Hybrid/EV Battery Negative Contactor Control Circuit Low"
   },
   {
     "dtc": "P0AE0",
-    "s_dsc": "Negative Contactor Control Circuit High",
+    "s_dsc": "Negative Contactor Control High",
     "l_dsc": "Hybrid/EV Battery Negative Contactor Control Circuit High"
   },
   {
     "dtc": "P0AE1",
-    "s_dsc": "Precharge Contactor Control Circuit",
-    "l_dsc": "Hybrid/EV Battery Precharge Contactor Control Circuit"
+    "s_dsc": "Precharge Contactor Circuit",
+    "l_dsc": "Hybrid/EV Battery Precharge Contactor Circuit"
   },
   {
     "dtc": "P0AE4",
-    "s_dsc": "Precharge Contactor Control Circuit High",
-    "l_dsc": "Hybrid/EV Battery Precharge Contactor Control Circuit High"
+    "s_dsc": "Precharge Contactor Control Open",
+    "l_dsc": "Hybrid/EV Battery Precharge Contactor Control Circuit/Open"
   },
   {
     "dtc": "P0AE6",
-    "s_dsc": "Precharge Contactor Circuit Range/Performance",
-    "l_dsc": "Hybrid/EV Battery Precharge Contactor Circuit Range/Performance"
+    "s_dsc": "Precharge Contactor Control Low",
+    "l_dsc": "Hybrid/EV Battery Precharge Contactor Control Circuit Low"
   },
   {
     "dtc": "P0AE7",
-    "s_dsc": "Precharge Contactor Circuit Low",
-    "l_dsc": "Hybrid/EV Battery Precharge Contactor Circuit Low"
+    "s_dsc": "Precharge Contactor Control High",
+    "l_dsc": "Hybrid/EV Battery Precharge Contactor Control Circuit High"
   },
   {
     "dtc": "P0B10",
-    "s_dsc": "Battery Current Sensor B Circuit",
-    "l_dsc": "Hybrid/EV Battery Current Sensor B Circuit"
+    "s_dsc": "Battery Current Sensor B Circuit Low",
+    "l_dsc": "Hybrid/EV Battery Pack Current Sensor B Circuit Low"
   },
   {
     "dtc": "P0B11",
-    "s_dsc": "Battery Current Sensor B Performance",
-    "l_dsc": "Hybrid/EV Battery Current Sensor B Circuit Range/Performance"
+    "s_dsc": "Battery Current Sensor B Circuit High",
+    "l_dsc": "Hybrid/EV Battery Pack Current Sensor B Circuit High"
   },
   {
     "dtc": "P0B3B",
-    "s_dsc": "Traction Battery Voltage Sense Circuit",
-    "l_dsc": "Hybrid/EV Battery Voltage Sense B Circuit"
+    "s_dsc": "Battery Voltage Sense A Circuit",
+    "l_dsc": "Hybrid/EV Battery Voltage Sense A Circuit"
   },
   {
     "dtc": "P0B3C",
-    "s_dsc": "Traction Battery Voltage Sense Range/Performance",
-    "l_dsc": "Hybrid/EV Battery Voltage Sense B Circuit Range/Performance"
+    "s_dsc": "Battery Voltage Sense A Range/Perf",
+    "l_dsc": "Hybrid/EV Battery Voltage Sense A Circuit Range/Performance"
   },
   {
     "dtc": "P0B3D",
-    "s_dsc": "Traction Battery Voltage Sense Circuit Low",
-    "l_dsc": "Hybrid/EV Battery Voltage Sense B Circuit Low"
+    "s_dsc": "Battery Voltage Sense A Circuit Low",
+    "l_dsc": "Hybrid/EV Battery Voltage Sense A Circuit Low"
   },
   {
     "dtc": "P0B3E",
-    "s_dsc": "Traction Battery Voltage Sense Circuit High",
-    "l_dsc": "Hybrid/EV Battery Voltage Sense B Circuit High"
+    "s_dsc": "Battery Voltage Sense A Circuit High",
+    "l_dsc": "Hybrid/EV Battery Voltage Sense A Circuit High"
   },
   {
     "dtc": "P0BBD",
-    "s_dsc": "Battery Pack Voltage Variation Exceeded",
+    "s_dsc": "Pack Voltage Variation Exceeded",
     "l_dsc": "Hybrid/EV Battery Pack Voltage Variation Exceeded Limit"
   },
   {
     "dtc": "P0C32",
-    "s_dsc": "DC/DC or Charging Circuit Fault",
-    "l_dsc": "DC/DC Converter or HV Charging Control Circuit Fault"
+    "s_dsc": "Battery Cooling System Performance",
+    "l_dsc": "Hybrid/EV Battery Cooling System Performance"
   },
   {
     "dtc": "P0C44",
-    "s_dsc": "Battery Pack Coolant / Thermal Sensor Circuit",
-    "l_dsc": "Hybrid/EV Battery Pack Thermal Sensor / Coolant Performance"
+    "s_dsc": "Battery Coolant Temp Sensor A Low",
+    "l_dsc": "Hybrid/EV Battery Pack Coolant Temperature Sensor Circuit Low"
   },
   {
     "dtc": "P0C45",
-    "s_dsc": "Battery Pack Cooling / Thermal Control Low",
-    "l_dsc": "Hybrid/EV Battery Pack Coolant / Thermal Control Circuit Low"
+    "s_dsc": "Battery Coolant Temp Sensor A High",
+    "l_dsc": "Hybrid/EV Battery Pack Coolant Temperature Sensor Circuit High"
   },
   {
     "dtc": "P0C77",
-    "s_dsc": "HV System Precharge Time Too Short",
+    "s_dsc": "Precharge Time Too Short",
     "l_dsc": "Hybrid/EV Battery System Precharge Time Too Short"
   },
   {
     "dtc": "P0C78",
-    "s_dsc": "HV System Precharge Time Too Long",
+    "s_dsc": "Precharge Time Too Long",
     "l_dsc": "Hybrid/EV Battery System Precharge Time Too Long"
   },
   {
     "dtc": "P0CA6",
-    "s_dsc": "HV Battery Charge/Discharge Sensor Circuit",
-    "l_dsc": "Hybrid/EV Battery Voltage/Current Plausibility Circuit"
+    "s_dsc": "Battery Charging Current High",
+    "l_dsc": "Hybrid/EV Battery Charging Current High"
   },
   {
     "dtc": "P0CA7",
-    "s_dsc": "HV Battery Sensor Range/Performance",
-    "l_dsc": "Hybrid/EV Battery Voltage/Current Sensor Range/Performance"
+    "s_dsc": "Battery Discharging Current High",
+    "l_dsc": "Hybrid/EV Battery Discharging Current High"
   },
   {
     "dtc": "P0CD7",
-    "s_dsc": "EVSE / Charger Interface Fault",
-    "l_dsc": "Battery Charger / EVSE Control Circuit Fault"
+    "s_dsc": "Battery Coolant Temp Sensor B Low",
+    "l_dsc": "Hybrid/EV Battery Pack Coolant Temperature Sensor B Circuit Low"
   },
   {
     "dtc": "P0CD8",
-    "s_dsc": "EVSE / Charger Interface Performance",
-    "l_dsc": "Battery Charger / EVSE Control Circuit Range/Performance"
+    "s_dsc": "Battery Coolant Temp Sensor B High",
+    "l_dsc": "Hybrid/EV Battery Pack Coolant Temperature Sensor B Circuit High"
   },
   {
     "dtc": "P0D08",
-    "s_dsc": "HV Charging Control / Voltage Fault",
-    "l_dsc": "Battery Charger High Voltage / Control Circuit Fault"
+    "s_dsc": "Charge Pos Contactor A Stuck Closed",
+    "l_dsc": "Battery Charging System Positive Contactor A Stuck Closed"
   },
   {
     "dtc": "P0D09",
-    "s_dsc": "HV Charging Control Circuit Range/Performance",
-    "l_dsc": "Battery Charger Control Circuit Range/Performance"
+    "s_dsc": "Charge Pos Contactor A Stuck Open",
+    "l_dsc": "Battery Charging System Positive Contactor A Stuck Open"
   },
   {
     "dtc": "P0D0A",
-    "s_dsc": "HV Charging Control Circuit Low",
-    "l_dsc": "Battery Charger Control Circuit Low"
+    "s_dsc": "Charge Pos Contactor A Control Open",
+    "l_dsc": "Battery Charging System Positive Contactor A Control Circuit/Open"
   },
   {
     "dtc": "P0D0C",
-    "s_dsc": "HV Charging Voltage/Current Circuit",
-    "l_dsc": "Battery Charger Input/Output Sense Circuit"
+    "s_dsc": "Charge Pos Contactor A Control Low",
+    "l_dsc": "Battery Charging System Positive Contactor A Control Circuit Low"
   },
   {
     "dtc": "P0D0D",
-    "s_dsc": "HV Charging Circuit Range/Performance",
-    "l_dsc": "Battery Charger Sense Circuit Range/Performance"
+    "s_dsc": "Charge Pos Contactor A Control High",
+    "l_dsc": "Battery Charging System Positive Contactor A Control Circuit High"
   },
   {
     "dtc": "P0D0F",
-    "s_dsc": "HV Charging Circuit High",
-    "l_dsc": "Battery Charger Sense Circuit High"
+    "s_dsc": "Charge Neg Contactor A Stuck Closed",
+    "l_dsc": "Battery Charging System Negative Contactor A Stuck Closed"
   },
   {
     "dtc": "P0D10",
-    "s_dsc": "Charger Coupler / Interface Circuit",
-    "l_dsc": "Battery Charger Coupler / Interface Sense Circuit"
+    "s_dsc": "Charge Neg Contactor A Stuck Open",
+    "l_dsc": "Battery Charging System Negative Contactor A Stuck Open"
   },
   {
     "dtc": "P0D11",
-    "s_dsc": "Charger Coupler / Interface Performance",
-    "l_dsc": "Battery Charger Coupler / Interface Circuit Range/Performance"
+    "s_dsc": "Charge Neg Contactor A Control Open",
+    "l_dsc": "Battery Charging System Negative Contactor A Control Circuit/Open"
   },
   {
     "dtc": "P0D13",
-    "s_dsc": "Charger Coupler / Interface High",
-    "l_dsc": "Battery Charger Coupler / Interface Circuit High"
+    "s_dsc": "Charge Neg Contactor A Control Low",
+    "l_dsc": "Battery Charging System Negative Contactor A Control Circuit Low"
   },
   {
     "dtc": "P0D14",
-    "s_dsc": "Charger Coupler / Interface Intermittent",
-    "l_dsc": "Battery Charger Coupler / Interface Circuit Intermittent"
+    "s_dsc": "Charge Neg Contactor A Control High",
+    "l_dsc": "Battery Charging System Negative Contactor A Control Circuit High"
   },
   {
     "dtc": "P0DAD",
-    "s_dsc": "HV Battery Thermal Sensor Circuit",
-    "l_dsc": "Hybrid/EV Battery Pack Thermal / Temperature Sensor Circuit"
+    "s_dsc": "Cell Balancing Circuit A Stuck On",
+    "l_dsc": "Hybrid/EV Battery Cell Balancing Circuit A Stuck On"
   },
   {
     "dtc": "P0DAE",
-    "s_dsc": "HV Battery Thermal Sensor Performance",
-    "l_dsc": "Hybrid/EV Battery Pack Thermal / Temperature Sensor Range/Performance"
+    "s_dsc": "Cell Balancing Circuit A Stuck Off",
+    "l_dsc": "Hybrid/EV Battery Cell Balancing Circuit A Stuck Off"
   },
   {
     "dtc": "P0E2F",
-    "s_dsc": "Cell Monitor / Balancing Circuit",
-    "l_dsc": "Hybrid/EV Battery Cell Balancing / Module Sense Circuit"
+    "s_dsc": "High Voltage Fuse B",
+    "l_dsc": "High Voltage Fuse B Open / Fault"
   },
   {
     "dtc": "P0E30",
-    "s_dsc": "Cell Monitor / Balancing Performance",
-    "l_dsc": "Hybrid/EV Battery Cell Balancing / Module Sense Performance"
+    "s_dsc": "High Voltage Fuse C",
+    "l_dsc": "High Voltage Fuse C Open / Fault"
   },
   {
     "dtc": "P0EDD",
-    "s_dsc": "HV Battery Pack Deterioration / Wear Latch",
-    "l_dsc": "Hybrid/EV Battery Pack Deterioration / Contactor Wear Counter Exceeded"
+    "s_dsc": "HV Battery Pack B Deterioration",
+    "l_dsc": "Hybrid/EV Battery Pack B Deterioration"
   },
   {
     "dtc": "P1614",
-    "s_dsc": "BPCM Internal Controller Fault",
-    "l_dsc": "FCA/Fiat BPCM Internal Memory / Processor Fault"
+    "s_dsc": "ECU Reset / Recovery Occurred",
+    "l_dsc": "Battery Pack Control Module (BPCM) ECU Reset/Recovery Occurred"
   },
   {
     "dtc": "P167B",
-    "s_dsc": "Controlled System Shutdown (Crash Lockout)",
-    "l_dsc": "Controlled System Shutdown Due to Impact Event (Crash Lockout Active)"
+    "s_dsc": "Controlled System Shutdown",
+    "l_dsc": "Controlled System Shutdown (Crash / Critical Safety Lockout)"
   },
   {
     "dtc": "P1A01",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A01)"
+    "s_dsc": "BPCM EEPROM Failure",
+    "l_dsc": "Battery Energy Control Module (BPCM) EEPROM Failure"
   },
   {
     "dtc": "P1A05",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A05)"
+    "s_dsc": "BPCM RAM Failure",
+    "l_dsc": "Battery Energy Control Module (BPCM) Random Access Memory (RAM) Failure"
   },
   {
     "dtc": "P1A06",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A06)"
+    "s_dsc": "BPCM ROM Failure",
+    "l_dsc": "Battery Energy Control Module (BPCM) Read Only Memory (ROM) Failure"
   },
   {
     "dtc": "P1A0C",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A0C)"
+    "s_dsc": "BPCM System Voltage Low",
+    "l_dsc": "Battery Energy Control Module (BPCM) System Voltage Low"
   },
   {
     "dtc": "P1A0D",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A0D)"
+    "s_dsc": "BPCM System Voltage High",
+    "l_dsc": "Battery Energy Control Module (BPCM) System Voltage High"
   },
   {
     "dtc": "P1A0E",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A0E)"
+    "s_dsc": "BPCM Accessory Wake-Up Low",
+    "l_dsc": "BPCM Hybrid Accessory Wake-Up Circuit Low"
   },
   {
     "dtc": "P1A0F",
-    "s_dsc": "FCA BPCM HV Battery Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Battery Fault (P1A0F)"
+    "s_dsc": "BPCM Accessory Wake-Up High",
+    "l_dsc": "BPCM Hybrid Accessory Wake-Up Circuit High"
   },
   {
     "dtc": "P1A21",
-    "s_dsc": "HV Contactor Control Sequence Incorrect",
-    "l_dsc": "Hybrid/EV Battery Contactor Control Sequence Incorrect"
+    "s_dsc": "HV Contactor Sequence Incorrect",
+    "l_dsc": "HV Battery Contactor Control Sequence Incorrect"
   },
   {
     "dtc": "P1A29",
-    "s_dsc": "FCA BPCM Contactor / State Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Contactor / State Fault (P1A29)"
+    "s_dsc": "Cell Supervisory Circuit A Failure",
+    "l_dsc": "Cell Supervisory Circuit (CSC) A Failure"
   },
   {
     "dtc": "P1A9A",
-    "s_dsc": "FCA BPCM Pack / Cell Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Pack / Cell Fault (P1A9A)"
+    "s_dsc": "Battery Temp Sensor 1 Range Low",
+    "l_dsc": "Hybrid/EV Battery Temperature Sensor 1 Out Of Range Low"
   },
   {
     "dtc": "P1A9B",
-    "s_dsc": "FCA BPCM Pack / Cell Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Pack / Cell Fault (P1A9B)"
+    "s_dsc": "Battery Temp Sensor 1 Range High",
+    "l_dsc": "Hybrid/EV Battery Temperature Sensor 1 Out Of Range High"
   },
   {
     "dtc": "P1AE2",
-    "s_dsc": "FCA BPCM Cell Monitor / CSC Fault",
-    "l_dsc": "FCA/Fiat BPCM Cell Monitor / CSC Fault (P1AE2)"
+    "s_dsc": "BPCM HVIL Interlock Circuit",
+    "l_dsc": "Battery Energy Control Module High Voltage System Interlock Circuit (Open)"
   },
   {
     "dtc": "P1AE3",
-    "s_dsc": "FCA BPCM Cell Monitor / CSC Fault",
-    "l_dsc": "FCA/Fiat BPCM Cell Monitor / CSC Fault (P1AE3)"
+    "s_dsc": "BPCM HVIL Interlock Circuit Low",
+    "l_dsc": "Battery Energy Control Module High Voltage System Interlock Circuit Low"
   },
   {
     "dtc": "P1AE4",
-    "s_dsc": "FCA BPCM Cell Monitor / CSC Fault",
-    "l_dsc": "FCA/Fiat BPCM Cell Monitor / CSC Fault (P1AE4)"
+    "s_dsc": "BPCM HVIL Interlock Circuit High",
+    "l_dsc": "Battery Energy Control Module High Voltage System Interlock Circuit High"
   },
   {
     "dtc": "P1C00",
-    "s_dsc": "FCA BPCM HV Pack Over/Under Limit",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Pack Limit Fault (P1C00)"
+    "s_dsc": "Battery Voltage Sense 1 Range Low",
+    "l_dsc": "Hybrid/EV Battery Voltage Sense 1 Out Of Range Low"
   },
   {
     "dtc": "P1C01",
-    "s_dsc": "FCA BPCM HV Pack Over/Under Limit",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific HV Pack Limit Fault (P1C01)"
+    "s_dsc": "Battery Voltage Sense 1 Range High",
+    "l_dsc": "Hybrid/EV Battery Voltage Sense 1 Out Of Range High"
   },
   {
     "dtc": "P1E1B",
     "s_dsc": "Battery-Side HV Isolation Fault",
-    "l_dsc": "High Voltage Battery-Side Voltage System Isolation Fault"
+    "l_dsc": "Hybrid/EV Battery Side Voltage System Isolation Fault"
   },
   {
     "dtc": "P1E73",
-    "s_dsc": "FCA BPCM Power/Thermal Limiting Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Limiting Fault (P1E73)"
+    "s_dsc": "HVIL Out Of Range Low",
+    "l_dsc": "High Voltage System Interlock Out Of Range Low"
   },
   {
     "dtc": "P1E74",
-    "s_dsc": "FCA BPCM Power/Thermal Limiting Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Limiting Fault (P1E74)"
+    "s_dsc": "HVIL Out Of Range High",
+    "l_dsc": "High Voltage System Interlock Out Of Range High"
   },
   {
     "dtc": "P1E75",
-    "s_dsc": "FCA BPCM Power/Thermal Limiting Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Limiting Fault (P1E75)"
+    "s_dsc": "BPCM HVIL Out Of Range Low",
+    "l_dsc": "Battery Energy Control Module High Voltage System Interlock Out Of Range Low"
   },
   {
     "dtc": "P1E76",
-    "s_dsc": "FCA BPCM Power/Thermal Limiting Fault",
-    "l_dsc": "FCA/Fiat BPCM Manufacturer-Specific Limiting Fault (P1E76)"
+    "s_dsc": "BPCM HVIL Out Of Range High",
+    "l_dsc": "Battery Energy Control Module High Voltage System Interlock Out Of Range High"
   },
   {
     "dtc": "P29FF",
-    "s_dsc": "BPCM General System Fault",
-    "l_dsc": "FCA/Fiat BPCM General System Fault (P29FF)"
+    "s_dsc": "HV Battery System Fault (P29FF)",
+    "l_dsc": "ISO/SAE Reserved / Manufacturer-Specific HV Battery Fault (P29FF)"
   },
   {
     "dtc": "B1CE9",
-    "s_dsc": "Body / Crash Input Fault",
-    "l_dsc": "BPCM Body / Crash Input Circuit Fault"
+    "s_dsc": "Body / Crash Signal Fault (B1CE9)",
+    "l_dsc": "Manufacturer-Specific Body / Crash Signal Plausibility Fault (B1CE9)"
   },
   {
     "dtc": "B273C",
-    "s_dsc": "Digital Crash Input Active",
-    "l_dsc": "Hardwired Digital Crash Input from Restraints Control Module Active"
+    "s_dsc": "Digital Crash Input",
+    "l_dsc": "Digital Crash Input Signal Fault / Active"
   },
   {
     "dtc": "U0074",
@@ -461,13 +461,13 @@
   },
   {
     "dtc": "U0151",
-    "s_dsc": "Lost Comm with Airbag ECU (ORC)",
-    "l_dsc": "Lost Communication With Restraints Control Module (Airbag / ORC)"
+    "s_dsc": "Lost Comm with ORC (Airbag)",
+    "l_dsc": "Lost Communication With Restraints Control Module (ORC)"
   },
   {
     "dtc": "U0293",
     "s_dsc": "Lost Comm with Hybrid/EV ECU (HCP)",
-    "l_dsc": "Lost Communication With Hybrid/EV Powertrain Control Module (HCP / VCU)"
+    "l_dsc": "Lost Communication With Hybrid/EV Powertrain Control Module (HCP)"
   },
   {
     "dtc": "U029A",
@@ -476,37 +476,37 @@
   },
   {
     "dtc": "U02AE",
-    "s_dsc": "Lost Comm with Thermal Control Module",
-    "l_dsc": "Lost Communication With Battery Thermal / Coolant Control Module"
+    "s_dsc": "Lost Comm with Battery Coolant Pump",
+    "l_dsc": "Lost Communication With Hybrid/EV Battery Coolant Pump"
   },
   {
     "dtc": "U0594",
-    "s_dsc": "Invalid Data from Hybrid/EV ECU",
-    "l_dsc": "Invalid Data Received From Hybrid/EV Powertrain Control Module"
+    "s_dsc": "Invalid Data from Hybrid/EV ECU (HCP)",
+    "l_dsc": "Invalid Data Received From Hybrid/EV Powertrain Control Module (HCP)"
   },
   {
     "dtc": "U064A",
-    "s_dsc": "Lost Comm with Auxiliary Sensor A",
-    "l_dsc": "Lost Communication With Battery Auxiliary / Cell Monitor Sensor"
+    "s_dsc": "Lost Comm with Battery Current Sensor A",
+    "l_dsc": "Lost Communication With Hybrid/EV Battery Pack Current Sensor A"
   },
   {
     "dtc": "U069E",
-    "s_dsc": "Lost Comm with Auxiliary Sensor B",
-    "l_dsc": "Lost Communication With Battery Auxiliary / Current Sensor"
+    "s_dsc": "Lost Comm with Coolant Heater A",
+    "l_dsc": "Lost Communication With Coolant Heater A"
   },
   {
     "dtc": "U1486",
-    "s_dsc": "Implausible CAN Data Received",
-    "l_dsc": "Implausible Vehicle / Wake-Up / Crash CAN Signal Received"
+    "s_dsc": "Implausible Data from PIM",
+    "l_dsc": "Implausible Data Received From Power Inverter Module (PIM)"
   },
   {
     "dtc": "U1885",
-    "s_dsc": "BPCM Lost Comm with Powertrain ECU",
-    "l_dsc": "BPCM Lost Communication With Hybrid/EV Powertrain Control Module (HCP)"
+    "s_dsc": "BPCM Lost Comm with HCP",
+    "l_dsc": "Battery Energy Control Module (BPCM) Lost Communication With HCP"
   },
   {
     "dtc": "U3017",
-    "s_dsc": "Control Module Timer / Wake-Up Fault",
-    "l_dsc": "Control Module Timer / RTC / Wake-Up Performance"
+    "s_dsc": "Control Module Timer/Clock Perf",
+    "l_dsc": "Control Module Timer/Clock Performance"
   }
 ]
