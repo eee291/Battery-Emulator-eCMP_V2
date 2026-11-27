@@ -18,6 +18,8 @@ static void log_reset_step(String& log, const char* label, const CAN_frame& rx) 
   log += buf;
 }
 
+// Verified from Crc_CalculateCRC8 @ 0x80023C28 & E2E RX check @ 0x800480E8:
+// SAE J1850 CRC-8: Poly = 0x1D (MSB-first), Init = 0xFF, XorOut = 0xFF, no Data ID
 uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   uint8_t crc = 0xFF;
   for (uint8_t i = 0; i < len; i++) {
@@ -30,14 +32,14 @@ uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
 }
 
 void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_b1, uint8_t state_b2_hi3, uint8_t counter) {
-  TX_1D8.data.u8[0] = 0xFF;
+  TX_1D8.data.u8[0] = 0x00;
   TX_1D8.data.u8[1] = cmd_b1;
   TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
-  TX_1D8.data.u8[3] = 0xFF;
-  TX_1D8.data.u8[4] = 0xFF;
+  TX_1D8.data.u8[3] = 0x00;
+  TX_1D8.data.u8[4] = 0x00;
   TX_1D8.data.u8[5] = static_cast<uint8_t>((TX_1D8.data.u8[5] & 0x0F) | ((counter & 0x0F) << 4));
   TX_1D8.data.u8[6] = crc8_sae_j1850(TX_1D8.data.u8, 6);
-  TX_1D8.data.u8[7] = 0xFF;
+  TX_1D8.data.u8[7] = 0x00;
 }
 
 void Fiat500eBattery::apply_e2e_340(uint8_t counter) {
@@ -178,6 +180,10 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
     if (data[0] > 0) {
       soh_pptt = static_cast<uint16_t>((static_cast<uint32_t>(data[0]) * 10000UL) / 255UL);
       uds_soh_seen = true;
+    }
+    if (length >= 7) {
+      uds_cap_nom_dAh = be16(data, 3);
+      uds_cap_rem_dAh = be16(data, 5);
     }
     return 0;
   }
@@ -351,7 +357,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // --- Contactor Command State Machine ---
+  // --- Contactor Command State Machine (ECMP-V2 pattern: runs on bench without inverter lock) ---
   bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset ||
                    has_hvil_dtc || has_crash_or_weld_dtc || has_iso_dtc;
   if (want_open) {
@@ -461,7 +467,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   uint8_t sent_this_tick = 0;
   static constexpr uint8_t MAX_TX_PER_TICK = 4;
 
-  // 10 ms: 0x1D8 + 0x1D7
+  // 10 ms: 0x1D8 (E2E) + 0x1D7
   if (static_cast<long>(currentMillis - next_tx_10ms) >= 0) {
     next_tx_10ms = currentMillis + 10;
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
@@ -499,7 +505,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     sent_this_tick += 1;
   }
 
-  // 20 ms slots
+  // 20 ms slots (E2E frames 0x340, 0x3FD, 0x3D2 + 0x15A, 0x108)
   if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_a) >= 0) {
     next_tx_20ms_a = currentMillis + 20;
     counter_340 = (counter_340 + 1) & 0x0F;
@@ -713,7 +719,11 @@ String Fiat500eBattery::get_uds_info_html() {
              "/255 | Display=" + String(soc_display_raw) + "/255 | B2=" + String(soh_306_b2_raw) + "</h4>";
   content += "<h4>0x356 Cutoff Limits: PackV=" + String(bcast_pack_v_356_V[0]) + "V/" + String(bcast_pack_v_356_V[1]) +
              "V | Cell=" + String(bcast_cell_v_356_mV[0]) + "mV/" + String(bcast_cell_v_356_mV[1]) + "mV</h4>";
-  content += "<h4>SOH (UDS 0xA029 / 0x306): " + String(soh_pptt / 100.0f, 2) + "%</h4>";
+  content += "<h4>SOH (UDS 0xA029 / 0x306): " + String(soh_pptt / 100.0f, 2) + "%";
+  if (uds_cap_nom_dAh > 0) {
+    content += " | Capacity: " + String(uds_cap_rem_dAh / 10.0f, 1) + " / " + String(uds_cap_nom_dAh / 10.0f, 1) + " Ah";
+  }
+  content += "</h4>";
   content += "<h4>Last Reset Log: " + reset_log + "</h4>";
   content += "<h4>Press Open Contactors before running BMS Reset.</h4>";
 
