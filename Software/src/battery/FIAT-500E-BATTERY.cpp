@@ -8,6 +8,18 @@ static inline uint16_t be16(const uint8_t* d, uint8_t i) {
   return static_cast<uint16_t>((static_cast<uint16_t>(d[i]) << 8) | d[i + 1]);
 }
 
+static inline bool timer_due(unsigned long now, unsigned long& next_ms, unsigned long period_ms) {
+  if (static_cast<long>(now - next_ms) >= 0) {
+    next_ms += period_ms;
+    // Catch up cleanly without bursting back-to-back frames if loop stalled
+    if (static_cast<long>(now - next_ms) >= static_cast<long>(period_ms)) {
+      next_ms = now + period_ms;
+    }
+    return true;
+  }
+  return false;
+}
+
 static void log_reset_step(String& log, const char* label, const CAN_frame& rx) {
   char buf[32];
   if (rx.data.u8[1] == 0x7F) {
@@ -20,6 +32,7 @@ static void log_reset_step(String& log, const char* label, const CAN_frame& rx) 
 
 // Verified from Crc_CalculateCRC8 @ 0x80023C28 & E2E RX check @ 0x800480E8:
 // SAE J1850 CRC-8: Poly = 0x1D (MSB-first), Init = 0xFF, XorOut = 0xFF, no Data ID
+// Counter rollover: mod 16 (& 0x0F), MaxDeltaCounter = 1
 uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   uint8_t crc = 0xFF;
   for (uint8_t i = 0; i < len; i++) {
@@ -65,11 +78,21 @@ void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
   if (pci == 0x00) {
     uint8_t l = rx.data.u8[0] & 0x0F;
     if (l == 1 && rx.data.u8[1] == 0x54) {
+      dtc_clear_log = "CLR:OK(54)";
       has_hvil_dtc = false;
       has_crash_or_weld_dtc = false;
       has_iso_dtc = false;
       snoop_len = 0;
-      isotp_quiet_until_ms = 0;
+      return;
+    }
+    if (l >= 3 && rx.data.u8[1] == 0x7F && rx.data.u8[2] == 0x14) {
+      char buf[32];
+      if (rx.data.u8[3] == 0x78) {
+        snprintf(buf, sizeof(buf), "CLR:PENDING(78)...");
+      } else {
+        snprintf(buf, sizeof(buf), "CLR:NRC(%02X)", rx.data.u8[3]);
+      }
+      dtc_clear_log = buf;
       return;
     }
     if (l >= 3 && l <= 7 && rx.data.u8[1] == 0x59 && rx.data.u8[2] == 0x02) {
@@ -127,7 +150,6 @@ void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
     has_iso_dtc = iso;
     snoop_len = 0;
     snoop_idx = 0;
-    isotp_quiet_until_ms = 0;
   }
 }
 
@@ -193,13 +215,6 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
 
 void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   if (rx_frame.ID == UDS_RSP_ID && rx_frame.DLC >= 2) {
-    if ((rx_frame.data.u8[0] & 0xF0) == 0x10) {
-      isotp_quiet_until_ms = millis() + 12;
-    } else if ((rx_frame.data.u8[0] & 0xF0) == 0x20 && rx_frame.data.u8[0] == 0x21) {
-      if (snoop_len == 0) {
-        isotp_quiet_until_ms = 0;
-      }
-    }
     snoop_uds_dtc_response(rx_frame);
   }
 
@@ -213,6 +228,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     case ID_BPCM_HV_150:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
+        memcpy(raw_150, rx_frame.data.u8, 8);
         hv_mode_150 = rx_frame.data.u8[0] & 0x03;
         hv_current_150_raw = static_cast<uint16_t>(((rx_frame.data.u8[1] & 0x3F) << 8) | rx_frame.data.u8[2]);
         hv_voltage_150_raw = static_cast<uint16_t>(((rx_frame.data.u8[3] & 0x0F) << 8) | rx_frame.data.u8[4]);
@@ -289,20 +305,33 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
 
     case UDS_RSP_ID:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (user_request_bms_reset && rx_frame.DLC >= 3) {
+      if (user_request_bms_reset && rx_frame.DLC >= 2) {
         uint8_t sid = rx_frame.data.u8[1];
+        // Handle NRC 0x78 (Response Pending) patiently while NVM erases
         if (sid == 0x7F && rx_frame.DLC >= 4 && rx_frame.data.u8[3] == 0x78) {
+          bms_reset_step_ticks = 0;
           return;
         }
         bool is_nrc = (sid == 0x7F);
         if (bms_reset_sm == 1 && (sid == 0x50 || is_nrc)) {
           log_reset_step(reset_log, "1003", rx_frame);
           bms_reset_sm = 2;
-        } else if (bms_reset_sm == 3 && (sid == 0x51 || is_nrc)) {
+          bms_reset_step_ticks = 0;
+        } else if (bms_reset_sm == 3 && (sid == 0x54 || is_nrc)) {
+          log_reset_step(reset_log, "14FF", rx_frame);
+          if (sid == 0x54) {
+            has_hvil_dtc = false;
+            has_crash_or_weld_dtc = false;
+            has_iso_dtc = false;
+          }
+          bms_reset_sm = 4;
+          bms_reset_step_ticks = 0;
+        } else if (bms_reset_sm == 5 && (sid == 0x51 || is_nrc)) {
           log_reset_step(reset_log, "1103", rx_frame);
           user_request_bms_reset = false;
           bms_reset_sm = 0;
           bms_reset_ticks = 0;
+          bms_reset_step_ticks = 0;
           cmd_state = CMD_IDLE;
           state_entered_ms = 0;
           closed_confirmed_ms = 0;
@@ -357,7 +386,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // --- Contactor Command State Machine (ECMP-V2 pattern: runs on bench without inverter lock) ---
+  // --- Contactor Command State Machine ---
   bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset ||
                    has_hvil_dtc || has_crash_or_weld_dtc || has_iso_dtc;
   if (want_open) {
@@ -414,9 +443,12 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     transmit_uds_can(currentMillis);
   }
 
-  // --- 250 ms BMS Soft Reset State Machine (10 03 -> 11 03 only) ---
+  // --- 250 ms BMS Safe Clear + Soft Reset State Machine (10 03 -> 14 FF FF FF -> 11 03) ---
+  // Forces 0x1D8 = IDLE and 0x15A = ACC/IGN-ON during clear to satisfy UDS 0x14 preconditions.
   if (user_request_bms_reset && (currentMillis - previousMillis250 >= INTERVAL_250_MS)) {
     previousMillis250 = currentMillis;
+    bms_reset_step_ticks++;
+
     if (bms_reset_sm == 0) {
       if (bms_reset_ticks == 0) {
         reset_log = "BMSRST: ";
@@ -424,114 +456,122 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
       if (bms_reset_ticks >= 4) {
         transmit_can_frame(&UDS_DIAG_EXT);
         bms_reset_sm = 1;
+        bms_reset_step_ticks = 0;
       }
     } else if (bms_reset_sm == 2) {
-      transmit_can_frame(&UDS_ECU_RESET_SOFT);
+      transmit_can_frame(&UDS_CLEAR_DTC);
       bms_reset_sm = 3;
-    } else if (bms_reset_sm == 3) {
+      bms_reset_step_ticks = 0;
+    } else if (bms_reset_sm == 4) {
+      transmit_can_frame(&UDS_ECU_RESET_SOFT);
+      bms_reset_sm = 5;
+      bms_reset_step_ticks = 0;
+    } else if (bms_reset_sm == 5 && bms_reset_step_ticks >= 2) {
       reset_log += "1103:SENT ";
       user_request_bms_reset = false;
       bms_reset_sm = 0;
       bms_reset_ticks = 0;
+      bms_reset_step_ticks = 0;
       cmd_state = CMD_IDLE;
       state_entered_ms = 0;
       closed_confirmed_ms = 0;
     }
 
-    if (user_request_bms_reset && ++bms_reset_ticks > 40) {
+    if (user_request_bms_reset && (++bms_reset_ticks > 48 || bms_reset_step_ticks > 16)) {
       reset_log += "TIMEOUT";
       user_request_bms_reset = false;
       bms_reset_sm = 0;
       bms_reset_ticks = 0;
+      bms_reset_step_ticks = 0;
       cmd_state = CMD_IDLE;
       state_entered_ms = 0;
     }
   }
 
 #if FIAT500E_SIMULATE_VEHICLE
-  if (currentMillis < isotp_quiet_until_ms) {
-    return;
-  }
-
   if (next_tx_10ms == 0) {
     next_tx_10ms = currentMillis;
-    next_tx_20ms_a = currentMillis;
-    next_tx_20ms_b = currentMillis + 10;
-    next_tx_20ms_c = currentMillis + 10;
-    next_tx_100ms_a = currentMillis + 20;
-    next_tx_100ms_b = currentMillis + 40;
-    next_tx_100ms_c = currentMillis + 60;
-    next_tx_100ms_d = currentMillis + 80;
+    next_tx_20ms_e2e_a = currentMillis + 4;
+    next_tx_20ms_e2e_b = currentMillis + 14;
+    next_tx_20ms_misc = currentMillis + 8;
+    next_tx_100ms_a = currentMillis + 22;
+    next_tx_100ms_b = currentMillis + 42;
+    next_tx_100ms_c = currentMillis + 62;
+    next_tx_100ms_d = currentMillis + 82;
+    next_tx_500ms_nm = currentMillis + 50;
   }
 
-  uint8_t sent_this_tick = 0;
-  static constexpr uint8_t MAX_TX_PER_TICK = 4;
-
-  // 10 ms: 0x1D8 (E2E) + 0x1D7
-  if (static_cast<long>(currentMillis - next_tx_10ms) >= 0) {
-    next_tx_10ms = currentMillis + 10;
+  // Priority 1 — 10 ms: 0x1D8 (E2E) + 0x1D7 (never paused or starved!)
+  if (timer_due(currentMillis, next_tx_10ms, 10)) {
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
     uint8_t cmd_b1 = req_close ? 0x03 : 0x01;
     uint8_t veh_st = (cmd_state == CMD_CLOSED_HOLD) ? 2 : (cmd_state == CMD_PRECHARGE_REQ) ? 1 : 0;
+    if (req_close) {
+      tx_close_req_count++;
+    }
     pack_and_sign_1d8(cmd_b1, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
     transmit_can_frame(&TX_1D7);
-    sent_this_tick += 2;
   }
 
-  // 100 ms slots checked before 20 ms to prevent starvation
-  if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_a) >= 0) {
-    next_tx_100ms_a = currentMillis + 100;
-    transmit_can_frame(&TX_212);
-    transmit_can_frame(&TX_38C);
-    sent_this_tick += 2;
-  }
-  if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_b) >= 0) {
-    next_tx_100ms_b = currentMillis + 100;
-    transmit_can_frame(&TX_39E);
-    transmit_can_frame(&TX_3D1);
-    sent_this_tick += 2;
-  }
-  if (sent_this_tick <= 2 && static_cast<long>(currentMillis - next_tx_100ms_c) >= 0) {
-    next_tx_100ms_c = currentMillis + 100;
-    transmit_can_frame(&TX_3E0);
-    transmit_can_frame(&TX_3EE);
-    sent_this_tick += 2;
-  }
-  if (sent_this_tick <= 3 && static_cast<long>(currentMillis - next_tx_100ms_d) >= 0) {
-    next_tx_100ms_d = currentMillis + 100;
-    transmit_can_frame(&TX_5A8);
-    sent_this_tick += 1;
-  }
-
-  // 20 ms slots (E2E frames 0x340, 0x3FD, 0x3D2 + 0x15A, 0x108)
-  if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_a) >= 0) {
-    next_tx_20ms_a = currentMillis + 20;
+  // Priority 2 — 20 ms E2E frames: 0x340 (PIM1) + 0x3FD (ESC)
+  if (timer_due(currentMillis, next_tx_20ms_e2e_a, 20)) {
     counter_340 = (counter_340 + 1) & 0x0F;
     apply_e2e_340(counter_340);
     transmit_can_frame(&TX_340);
     counter_3fd = (counter_3fd + 1) & 0x0F;
     apply_e2e_3fd(counter_3fd);
     transmit_can_frame(&TX_3FD);
-    sent_this_tick += 2;
   }
-  if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_b) >= 0) {
-    next_tx_20ms_b = currentMillis + 20;
+
+  // Priority 2 — 20 ms E2E frame: 0x3D2 (PIM2) + 0x15A (Key/Power mode)
+  if (timer_due(currentMillis, next_tx_20ms_e2e_b, 20)) {
     counter_3d2 = (counter_3d2 + 1) & 0x0F;
     apply_e2e_3d2(counter_3d2);
     transmit_can_frame(&TX_3D2);
+    // Drop to ACC (0x01) during BMS reset/clear sequence, RUN (0x02) otherwise
+    TX_15A.data.u8[0] = user_request_bms_reset ? 0x01 : 0x02;
     transmit_can_frame(&TX_15A);
-    sent_this_tick += 2;
   }
-  if (sent_this_tick <= (MAX_TX_PER_TICK - 2) && static_cast<long>(currentMillis - next_tx_20ms_c) >= 0) {
-    next_tx_20ms_c = currentMillis + 20;
+
+  // Priority 3 — 20 ms non-E2E: 0x108 + 0x301 (Handle 0x4C, active timeout)
+  if (timer_due(currentMillis, next_tx_20ms_misc, 20)) {
+    transmit_can_frame(&TX_108);
+#if FIAT500E_SEND_EXTRA_IDS
+    transmit_can_frame(&TX_301);
+#endif
 #if FIAT500E_SEND_0B4
     transmit_can_frame(&TX_0B4);
 #endif
-    transmit_can_frame(&TX_108);
-    sent_this_tick += 2;
   }
+
+  // Priority 4 — 100 ms slots (staggered to avoid TX FIFO bursts)
+  if (timer_due(currentMillis, next_tx_100ms_a, 100)) {
+    transmit_can_frame(&TX_212);
+    transmit_can_frame(&TX_38C);
+  }
+  if (timer_due(currentMillis, next_tx_100ms_b, 100)) {
+    transmit_can_frame(&TX_39E);
+    transmit_can_frame(&TX_3D1);
+  }
+  if (timer_due(currentMillis, next_tx_100ms_c, 100)) {
+    transmit_can_frame(&TX_3E0);
+    transmit_can_frame(&TX_3EE);
+  }
+  if (timer_due(currentMillis, next_tx_100ms_d, 100)) {
+    transmit_can_frame(&TX_5A8);
+#if FIAT500E_SEND_EXTRA_IDS
+    transmit_can_frame(&TX_5EE);
+#endif
+  }
+
+  // Priority 5 — 500 ms CAN Network Management keep-alive (0x655)
+#if FIAT500E_SEND_EXTRA_IDS
+  if (timer_due(currentMillis, next_tx_500ms_nm, 500)) {
+    transmit_can_frame(&TX_655);
+  }
+#endif
 #endif
 }
 
@@ -662,7 +702,7 @@ void Fiat500eBattery::update_values() {
 
 String Fiat500eBattery::get_uds_info_html() {
   String content;
-  content.reserve(2800);
+  content.reserve(3200);
 
   content += "<h3>Fiat 500e (2020+) BPCM Status [" + String(BUILD_TAG) + "]</h3>";
 
@@ -681,7 +721,7 @@ String Fiat500eBattery::get_uds_info_html() {
       content += "CLOSED HOLD (0x1D8)";
       break;
   }
-  content += "</h4>";
+  content += " | Close TX: " + String(tx_close_req_count) + "</h4>";
 
   content += "<h4>BPCM Physical Contactor State (0x150): ";
   if (hv_state_150 == BPCM_CONT_OPEN_IDLE) {
@@ -705,8 +745,11 @@ String Fiat500eBattery::get_uds_info_html() {
   float i150 = (hv_current_150_raw >= 1 && hv_current_150_raw <= 10241)
                    ? (static_cast<int32_t>(hv_current_150_raw) - HV_CURR_150_OFFSET_DA) / 10.0f
                    : 0.0f;
+  char raw150_str[32];
+  snprintf(raw150_str, sizeof(raw150_str), "%02X %02X %02X %02X %02X %02X %02X %02X",
+           raw_150[0], raw_150[1], raw_150[2], raw_150[3], raw_150[4], raw_150[5], raw_150[6], raw_150[7]);
   content += "<h4>0x150 HV Stack: " + String(v150, 1) + " V | " + String(i150, 1) + " A (Mode=" + String(hv_mode_150) +
-             ", State=0x" + String(hv_state_150, HEX) + ")</h4>";
+             ", State=0x" + String(hv_state_150, HEX) + ") [" + String(raw150_str) + "]</h4>";
   content += "<h4>0x220 Live Cell mV: " + String(bcast_cell_v_220_mV[0]) + " / " + String(bcast_cell_v_220_mV[1]) +
              " / " + String(bcast_cell_v_220_mV[2]) + " mV</h4>";
   content += "<h4>0x2C6 Current Limits: " + String(curr_lim_2c6_dA[0] / 10.0f, 1) + " A / " +
@@ -724,8 +767,9 @@ String Fiat500eBattery::get_uds_info_html() {
     content += " | Capacity: " + String(uds_cap_rem_dAh / 10.0f, 1) + " / " + String(uds_cap_nom_dAh / 10.0f, 1) + " Ah";
   }
   content += "</h4>";
+  content += "<h4>Last DTC Clear Reply: " + dtc_clear_log + "</h4>";
   content += "<h4>Last Reset Log: " + reset_log + "</h4>";
-  content += "<h4>Press Open Contactors before running BMS Reset.</h4>";
+  content += "<h4>Use BMS Reset to run Extended Session (10 03) + Clear DTC (14 FF) + Soft Reset (11 03).</h4>";
 
   return content;
 }
