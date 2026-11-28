@@ -67,10 +67,9 @@ void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, 
 // - B6[3]   (0x0E8, 1b): PIM1 active boolean (1 only in Closed Hold, 0 in Idle/Precharge)
 // - B6[7:4] (0x0E9, 4b): Counter
 // - B7[7:0] (0x0E6, 8b): CRC-8 over Bytes 0..6
-void Fiat500eBattery::apply_e2e_340(uint8_t counter) {
-  bool is_closed = (cmd_state == CMD_CLOSED_HOLD);
-  uint8_t mode_3b = is_closed ? 0x02 : 0x01;
-  uint8_t act_1b = is_closed ? 0x08 : 0x00;
+void Fiat500eBattery::apply_e2e_340(uint8_t counter, bool hv_bus_active) {
+  uint8_t mode_3b = hv_bus_active ? 0x02 : 0x01;
+  uint8_t act_1b = hv_bus_active ? 0x08 : 0x00;
   TX_340.data.u8[6] = static_cast<uint8_t>(mode_3b | act_1b | ((counter & 0x0F) << 4));
   TX_340.data.u8[7] = crc8_sae_j1850(TX_340.data.u8, 7);
 }
@@ -83,9 +82,8 @@ void Fiat500eBattery::apply_e2e_340(uint8_t counter) {
 // - B6[1:0] (0x0F8, 2b): PIM2 status (0x01)
 // - B6[7:4] (0x0FB, 4b): Counter
 // - B7[7:0] (0x0F7, 8b): CRC-8 over Bytes 0..6
-void Fiat500eBattery::apply_e2e_3d2(uint8_t counter) {
+void Fiat500eBattery::apply_e2e_3d2(uint8_t counter, bool hv_bus_active) {
   bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-  bool is_closed = (cmd_state == CMD_CLOSED_HOLD);
 
   uint16_t v9 = 0;
   if (req_close) {
@@ -93,8 +91,8 @@ void Fiat500eBattery::apply_e2e_3d2(uint8_t counter) {
     v9 = (pack_v > 175) ? static_cast<uint16_t>((pack_v - 175) & 0x01FF) : 0;
   }
 
-  uint8_t pim_st_hi3 = is_closed ? (2U << 5) : (1U << 5);  // 0x40 in Closed Hold, 0x20 in Idle/Precharge
-  uint8_t pim_act_b3 = is_closed ? 0x08U : 0x00U;
+  uint8_t pim_st_hi3 = hv_bus_active ? (2U << 5) : (1U << 5);  // 0x40 in Closed Hold, 0x20 in Idle/Precharge
+  uint8_t pim_act_b3 = hv_bus_active ? 0x08U : 0x00U;
   uint8_t v9_hi1 = static_cast<uint8_t>((v9 >> 8) & 0x01U);
 
   TX_3D2.data.u8[4] = static_cast<uint8_t>(pim_st_hi3 | pim_act_b3 | v9_hi1);
@@ -402,6 +400,8 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
 }
 
 void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
+  static unsigned long first_rx_ms = 0;
+
   if (datalayer_battery->status.CAN_battery_still_alive == 0) {
     first_rx_ms = 0;
     cmd_state = CMD_IDLE;
@@ -477,6 +477,8 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
+  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD);
+
   if (!user_request_bms_reset) {
     transmit_uds_can(currentMillis);
   }
@@ -542,12 +544,11 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   if (timer_due(currentMillis, next_tx_10ms, 10)) {
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-    bool is_closed = (cmd_state == CMD_CLOSED_HOLD);
 
     // 1 = Open/Idle (0x09), 3 = Close (0x03)
     uint8_t cmd_2bit = req_close ? 3 : 1;
     // Vehicle State (B2[7:5]): 1 (0x20 Standby) in Idle/Precharge, 2 (0x40 Drive) only when Closed!
-    uint8_t veh_st = is_closed ? 2 : 1;
+    uint8_t veh_st = hv_bus_active ? 2 : 1;
 
     if (req_close) {
       tx_close_req_count++;
@@ -563,7 +564,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   // Priority 2a — 20 ms E2E frames: 0x340 (PIM1) + 0x3FD (ESC)
   if (timer_due(currentMillis, next_tx_20ms_e2e_a, 20)) {
     counter_340 = (counter_340 + 1) & 0x0F;
-    apply_e2e_340(counter_340);
+    apply_e2e_340(counter_340, hv_bus_active);
     transmit_can_frame(&TX_340);
     counter_3fd = (counter_3fd + 1) & 0x0F;
     apply_e2e_3fd(counter_3fd);
@@ -573,7 +574,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   // Priority 2b — 20 ms E2E frame: 0x3D2 (PIM2) + 0x15A (Key/Power mode)
   if (timer_due(currentMillis, next_tx_20ms_e2e_b, 20)) {
     counter_3d2 = (counter_3d2 + 1) & 0x0F;
-    apply_e2e_3d2(counter_3d2);
+    apply_e2e_3d2(counter_3d2, hv_bus_active);
     transmit_can_frame(&TX_3D2);
 
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
