@@ -22,6 +22,11 @@
 // 1 = send CanIf RX IDs (0x301 Handle 0x4C [timeout active], 0x5EE Handle 0x4B, 0x655 NM)
 #define FIAT500E_SEND_EXTRA_IDS 1
 
+// Optional hardwired Pin 5 redundant PWM output (100 Hz: 20% Open / 70% Close via 5V buffer)
+// Set to -1 to disable (pure CAN-only mode)
+#define FIAT500E_PIN5_PWM_GPIO -1
+#define FIAT500E_PIN5_PWM_INVERT 0
+
 class Fiat500eBattery : public UdsCanBattery {
  public:
   Fiat500eBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, CAN_Interface targetCan) : UdsCanBattery(targetCan) {
@@ -51,7 +56,7 @@ class Fiat500eBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  static constexpr const char* BUILD_TAG = "v1.7-uds";
+  static constexpr const char* BUILD_TAG = "v1.8-uds";
 
 #if FIAT500E_PACK_VARIANT == 1
   static const int NUMBER_OF_CELLS = 108;
@@ -116,7 +121,6 @@ class Fiat500eBattery : public UdsCanBattery {
   ContactorCmdState cmd_state = CMD_IDLE;
   unsigned long state_entered_ms = 0;
   unsigned long closed_confirmed_ms = 0;
-  unsigned long first_rx_ms = 0;
 
   // Drift-free staggered TX timers (E2E frames prioritized)
   unsigned long next_tx_10ms = 0;
@@ -137,19 +141,22 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t counter_3fd = 0;
   uint32_t tx_close_req_count = 0;
 
-  // --- Bus 1 Vehicle RX frames (safe baseline + verified 0x1D8 complement check) ---
+  // --- Bus 1 Vehicle RX frames (factory DBC verified from 0x0FC4F8) ---
   CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x02, 0x11, 0x01, 0x00}};
+  // 0x1D7: only B0[6] (0x40) & B0[7] (0x80) are read by BPCM
   CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  // TX_1D8 Byte 1: 0x09 in Idle (cmd=1, check=1^3=2 -> (2<<2)|1 = 0x09 per 0x8008931C), 0x03 on Close
-  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // 0x1D8: B1 = 0x0C in Idle (exact ROM safe-idle fallback 0x80018438), 0x03 on Close
+  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0}};
   CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0}};
+  // 0x340: only B6 & B7 read (B6[2:0]=mode, B6[3]=active bool, B6[7:4]=cnt, B7=CRC)
   CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
   CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
   CAN_frame TX_39E = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x39E, .data = {0}};
   CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00}};
+  // 0x3D2: only B4..B7 read (B4[7:5]=PIM state, B4[3]=active bool, B4[0]+B5=9b val, B6[1:0]=mode, B6[7:4]=cnt, B7=CRC)
   CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00}};
   CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
   CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
@@ -210,9 +217,10 @@ class Fiat500eBattery : public UdsCanBattery {
 
   static uint8_t crc8_sae_j1850(const uint8_t* data, uint8_t len);
   void pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, uint8_t counter);
-  void apply_e2e_340(uint8_t counter);
-  void apply_e2e_3d2(uint8_t counter);
+  void apply_e2e_340(uint8_t counter, bool hv_bus_active);
+  void apply_e2e_3d2(uint8_t counter, bool hv_bus_active);
   void apply_e2e_3fd(uint8_t counter);
+  void update_pin5_pwm(bool req_close);
   void snoop_uds_dtc_response(const CAN_frame& rx);
 };
 
