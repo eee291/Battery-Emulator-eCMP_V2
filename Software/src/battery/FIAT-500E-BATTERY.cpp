@@ -43,20 +43,21 @@ uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   return static_cast<uint8_t>(crc ^ 0xFF);
 }
 
-// Verified from ComSignal table @ 0x0FC4F8 (signals 0x0FD..0x102) & gate @ 0x80089310:
+// Verified from ComSignal table @ 0x0FC4F8 & checks @ 0x800C0262 / 0x80089310:
 // - B1[1:0] (0x0FF, 2b): cmd (0=0x0C fallback, 1=0x09 Open/Idle, 3=0x03 Close)
 // - B1[2]   (0x102, 1b) & B1[3] (0x0FE, 1b): complement check bits ((cmd ^ 3) & 3)
 // - B2[7:5] (0x100, 3b): Vehicle State (1=Standby in Idle/Precharge, 2=Drive in Closed Hold)
-// - B5[7:4] (0x101, 4b): Counter
+// - B3[7:0]: HCP_OperatingMode (MUST BE 0x02 = RUN, verified at 0x800C0262!)
+// - B5[7:4] (0x101, 4b): Counter; B5[0] = 1 (prevents 0x80087EB8 zero-drop)
 // - B6[7:0] (0x0FD, 8b): CRC-8 over Bytes 0..5
 void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, uint8_t counter) {
   uint8_t cmd_b1 = static_cast<uint8_t>((cmd_2bit & 0x03) | (((cmd_2bit ^ 0x03) & 0x03) << 2));
   TX_1D8.data.u8[0] = 0x00;
   TX_1D8.data.u8[1] = cmd_b1;
   TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
-  TX_1D8.data.u8[3] = 0x00;
+  TX_1D8.data.u8[3] = 0x02;  // HCP RUN Mode (Fixes U0594-00, checked by 0x800C0262!)
   TX_1D8.data.u8[4] = 0x00;
-  TX_1D8.data.u8[5] = static_cast<uint8_t>((counter & 0x0F) << 4);
+  TX_1D8.data.u8[5] = static_cast<uint8_t>(((counter & 0x0F) << 4) | 0x01);  // Low bit non-zero
   TX_1D8.data.u8[6] = crc8_sae_j1850(TX_1D8.data.u8, 6);
   TX_1D8.data.u8[7] = 0x00;
 }
@@ -556,7 +557,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     pack_and_sign_1d8(cmd_2bit, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
 
-    // Verified from 0x0FC4F8 (signals 0x104=B0[6] 0x40, 0x105=B0[7] 0x80): only Byte 0 bits 6..7 are read!
+    // Verified from 0x0FC4F8: only Byte 0 bits 6..7 are read!
     TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
     transmit_can_frame(&TX_1D7);
   }
@@ -583,14 +584,15 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     transmit_can_frame(&TX_15A);
   }
 
-  // Priority 3 — 20 ms non-E2E: 0x108 + 0x301 (Handle 0x4C)
+  // Priority 3 — 20 ms non-E2E: 0x108 + 0x301 (VCU_1) + 0x3D1 (HCP_3) + 0x0B4 (BCM_1)
   if (timer_due(currentMillis, next_tx_20ms_misc, 20)) {
     transmit_can_frame(&TX_108);
 #if FIAT500E_SEND_EXTRA_IDS
-    transmit_can_frame(&TX_301);
+    transmit_can_frame(&TX_301);  // Clears Timeout 0x05 (U0293/U1885)
 #endif
+    transmit_can_frame(&TX_3D1);  // Sent at 20ms to prevent Timeout 0x72 (U0293/U1885)!
 #if FIAT500E_SEND_0B4
-    transmit_can_frame(&TX_0B4);
+    transmit_can_frame(&TX_0B4);  // Clears Timeout 0x79 & satisfies Channel B (U1486)
 #endif
   }
 
@@ -598,19 +600,19 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   if (timer_due(currentMillis, next_tx_100ms_a, 100)) {
     transmit_can_frame(&TX_212);
     transmit_can_frame(&TX_38C);
+    transmit_can_frame(&TX_084);  // Satisfies Channel A crash status (U1486)
   }
   if (timer_due(currentMillis, next_tx_100ms_b, 100)) {
     transmit_can_frame(&TX_39E);
-    transmit_can_frame(&TX_3D1);
   }
   if (timer_due(currentMillis, next_tx_100ms_c, 100)) {
     transmit_can_frame(&TX_3E0);
-    transmit_can_frame(&TX_3EE);
+    transmit_can_frame(&TX_3EE);  // Clears Timeout 0x81 (U0293/U1885)
   }
   if (timer_due(currentMillis, next_tx_100ms_d, 100)) {
     transmit_can_frame(&TX_5A8);
 #if FIAT500E_SEND_EXTRA_IDS
-    transmit_can_frame(&TX_5EE);
+    transmit_can_frame(&TX_5EE);  // Clears Timeout 0x71
 #endif
   }
 

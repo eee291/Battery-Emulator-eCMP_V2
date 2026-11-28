@@ -16,10 +16,10 @@
 // 0 = 1-PID safe mode (0xA029 SOH + Ah), 1 = also poll per-cell DIDs (0xA100..0xA108)
 #define FIAT500E_POLL_CELL_DIDS 0
 
-// 0 = omit 0x0B4 (no timeout in Com_RxPduInfo), 1 = send 0x0B4 with crash bit = 0
-#define FIAT500E_SEND_0B4 0
+// 1 = send 0x0B4 (clears Timeout 0x79 & satisfies Channel B crash qualification)
+#define FIAT500E_SEND_0B4 1
 
-// 1 = send CanIf RX IDs (0x301 Handle 0x4C [timeout active], 0x5EE Handle 0x4B, 0x655 NM)
+// 1 = send CanIf RX IDs (0x301 Handle 0x4C [timeout 0x05], 0x5EE Handle 0x4B, 0x655 NM)
 #define FIAT500E_SEND_EXTRA_IDS 1
 
 // Optional hardwired Pin 5 redundant PWM output (100 Hz: 20% Open / 70% Close via 5V buffer)
@@ -56,7 +56,7 @@ class Fiat500eBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  static constexpr const char* BUILD_TAG = "v1.8-uds";
+  static constexpr const char* BUILD_TAG = "v1.9-uds";
 
 #if FIAT500E_PACK_VARIANT == 1
   static const int NUMBER_OF_CELLS = 108;
@@ -141,24 +141,30 @@ class Fiat500eBattery : public UdsCanBattery {
   uint8_t counter_3fd = 0;
   uint32_t tx_close_req_count = 0;
 
-  // --- Bus 1 Vehicle RX frames (factory DBC verified from 0x0FC4F8) ---
-  CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // --- Bus 1 Vehicle RX frames ---
+  // 0x084: ORC_1 Airbag Status (Channel A crash signal, Bit 6 = 0: No Crash)
+  CAN_frame TX_084 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x084, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // 0x0B4: BCM_1 (Timeout 0x79 ACTIVE, Channel B crash/wake-up, B0=0x01 Clamp 15 ON)
+  CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x02, 0x11, 0x01, 0x00}};
   // 0x1D7: only B0[6] (0x40) & B0[7] (0x80) are read by BPCM
   CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  // 0x1D8: B1 = 0x0C in Idle (exact ROM safe-idle fallback 0x80018438), 0x03 on Close
-  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+  // 0x1D8: B1 = 0x0C Idle / 0x03 Close, B3 = 0x02 RUN (0x800C0262), B5 low nibble = 0x01
+  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x0C, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00}};
   CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0}};
-  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0}};
+  // 0x301: VCU_1 (Timeout 0x05 ACTIVE, B0=0x01 VCU Ready)
+  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   // 0x340: only B6 & B7 read (B6[2:0]=mode, B6[3]=active bool, B6[7:4]=cnt, B7=CRC)
   CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
   CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
   CAN_frame TX_39E = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x39E, .data = {0}};
+  // 0x3D1: HCP_3 (Timeout 0x72 ACTIVE — sent at 20ms to prevent timeout)
   CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00}};
   // 0x3D2: only B4..B7 read (B4[7:5]=PIM state, B4[3]=active bool, B4[0]+B5=9b val, B6[1:0]=mode, B6[7:4]=cnt, B7=CRC)
   CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00}};
   CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
+  // 0x3EE: HCP_4 (Timeout 0x81 ACTIVE)
   CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_3FD = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3FD, .data = {0}};
   CAN_frame TX_5A8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x5A8, .data = {0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01}};
