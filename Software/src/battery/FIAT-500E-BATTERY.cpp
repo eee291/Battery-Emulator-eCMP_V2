@@ -4,6 +4,14 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
+// Live diagnostics (file-scope static so FIAT-500E-BATTERY.h does not need editing)
+static uint8_t dbg_raw_0e0[8] = {0};
+static uint8_t dbg_raw_151[8] = {0};
+static uint8_t dbg_raw_1d0[8] = {0};
+static unsigned long dbg_last_1d8_ms = 0;
+static uint16_t dbg_1d8_max_gap_ms = 0;
+static uint32_t dbg_1d8_late_cnt = 0;
+
 static inline uint16_t be16(const uint8_t* d, uint8_t i) {
   return static_cast<uint16_t>((static_cast<uint16_t>(d[i]) << 8) | d[i + 1]);
 }
@@ -237,6 +245,21 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   }
 
   switch (rx_frame.ID) {
+    case ID_BPCM_0E0:
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (rx_frame.DLC == 8) memcpy(dbg_raw_0e0, rx_frame.data.u8, 8);
+      return;
+
+    case ID_BPCM_151:
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (rx_frame.DLC == 8) memcpy(dbg_raw_151, rx_frame.data.u8, 8);
+      return;
+
+    case ID_BPCM_SAFETY_1D0:
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (rx_frame.DLC == 8) memcpy(dbg_raw_1d0, rx_frame.data.u8, 8);
+      return;
+
     case ID_BPCM_HV_150:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
@@ -350,10 +373,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       return;
 
-    case ID_BPCM_0E0:
     case ID_BPCM_107:
-    case ID_BPCM_151:
-    case ID_BPCM_SAFETY_1D0:
     case ID_BPCM_2C3:
     case ID_BPCM_2C4:
     case ID_BPCM_312:
@@ -487,13 +507,24 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     next_tx_10ms = currentMillis;
   }
 
-  // Strict 10 ms slot-based scheduler: max 3 frames/tick to prevent MCP2515 TX buffer drops!
   if (timer_due(currentMillis, next_tx_10ms, 10)) {
+    if (dbg_last_1d8_ms != 0) {
+      unsigned long gap = currentMillis - dbg_last_1d8_ms;
+      if (gap > dbg_1d8_max_gap_ms && gap < 60000) {
+        dbg_1d8_max_gap_ms = static_cast<uint16_t>(gap);
+      }
+      if (gap >= 25) {
+        dbg_1d8_late_cnt++;
+      }
+    }
+    dbg_last_1d8_ms = currentMillis;
+
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
     uint8_t cmd_2bit = req_close ? 3 : 1;
-    uint8_t veh_st = hv_bus_active ? 2 : 1;
+    // Test veh_st = 2 during PRECHARGE_REQ & CLOSED_HOLD (tests 0x800C027E gate)
+    uint8_t veh_st = req_close ? 2 : 1;
 
-    // Frame 1 (every 10 ms): 0x1D8 (E2E, 30ms timeout)
+    // 10 ms: 0x1D8 (E2E) + 0x1D7
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     if (req_close) {
       tx_close_req_count++;
@@ -501,82 +532,71 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     pack_and_sign_1d8(cmd_2bit, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
 
-    // Frame 2 (alternating 20 ms): 0x3D2 on even ticks, 0x340 on odd ticks
+    TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
+    transmit_can_frame(&TX_1D7);
+
+    // 20 ms alternating halves (keeps all fast Bus 1 frames at 20 ms without bursting)
     if ((tx_slot & 1) == 0) {
       counter_3d2 = (counter_3d2 + 1) & 0x0F;
       apply_e2e_3d2(counter_3d2, hv_bus_active);
       transmit_can_frame(&TX_3D2);
+
+      TX_15A.data.u8[0] = 0x02;
+      TX_15A.data.u8[1] = req_close ? 0x33 : 0x11;
+      transmit_can_frame(&TX_15A);
+
+      transmit_can_frame(&TX_3EE);
+      transmit_can_frame(&TX_3D1);
     } else {
       counter_340 = (counter_340 + 1) & 0x0F;
       apply_e2e_340(counter_340, hv_bus_active);
       transmit_can_frame(&TX_340);
+
+      counter_3fd = (counter_3fd + 1) & 0x0F;
+      apply_e2e_3fd(counter_3fd);
+      transmit_can_frame(&TX_3FD);
+
+      transmit_can_frame(&TX_108);
+#if FIAT500E_SEND_EXTRA_IDS
+      transmit_can_frame(&TX_301);
+#endif
     }
 
-    // Frame 3 (50 ms cycle across slots 0..4, repeated on 5..9): fast non-E2E & 0x3FD
-    switch (tx_slot % 5) {
-      case 0:
-        transmit_can_frame(&TX_3EE);  // 50 ms (< 90 ms timeout in 0x0E29A0)
-        break;
-      case 1:
-        TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
-        transmit_can_frame(&TX_1D7);  // 50 ms
-        break;
-      case 2:
-        counter_3fd = (counter_3fd + 1) & 0x0F;
-        apply_e2e_3fd(counter_3fd);
-        transmit_can_frame(&TX_3FD);  // 50 ms E2E
-        break;
-      case 3:
-        TX_15A.data.u8[0] = 0x02;
-        TX_15A.data.u8[1] = req_close ? 0x33 : 0x11;
-        transmit_can_frame(&TX_15A);  // 50 ms
-        break;
-      case 4:
-        transmit_can_frame(&TX_3D1);  // 50 ms
-        break;
-    }
-
-    // Frame 4 (100 ms cycle across slots 0..9): 1 slow frame per tick
+    // 100 ms slow frames (1 per 10 ms tick)
     switch (tx_slot % 10) {
       case 0:
-        transmit_can_frame(&TX_108);
-        break;
-      case 1:
-#if FIAT500E_SEND_EXTRA_IDS
-        transmit_can_frame(&TX_301);
-#endif
-        break;
-      case 2:
         transmit_can_frame(&TX_212);
         break;
-      case 3:
+      case 1:
         transmit_can_frame(&TX_38C);
         break;
-      case 4:
+      case 2:
         transmit_can_frame(&TX_39E);
         break;
-      case 5:
+      case 3:
         transmit_can_frame(&TX_3E0);
         break;
-      case 6:
+      case 4:
         transmit_can_frame(&TX_5A8);
         break;
-      case 7:
+      case 5:
 #if FIAT500E_SEND_0B4
         transmit_can_frame(&TX_0B4);
 #endif
         break;
-      case 8:
+      case 6:
 #if FIAT500E_SEND_EXTRA_IDS
         transmit_can_frame(&TX_5EE);
 #endif
         break;
-      case 9:
+      case 7:
 #if FIAT500E_SEND_EXTRA_IDS
         if ((tx_slot / 10) == 0) {
-          transmit_can_frame(&TX_655);  // 500 ms NM keep-alive
+          transmit_can_frame(&TX_655);
         }
 #endif
+        break;
+      default:
         break;
     }
 
@@ -710,11 +730,18 @@ void Fiat500eBattery::update_values() {
   }
 }
 
+static String hex8_str(const uint8_t* d) {
+  char buf[28];
+  snprintf(buf, sizeof(buf), "%02X %02X %02X %02X %02X %02X %02X %02X",
+           d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+  return String(buf);
+}
+
 String Fiat500eBattery::get_uds_info_html() {
   String content;
-  content.reserve(3200);
+  content.reserve(3600);
 
-  content += "<h3>Fiat 500e (2020+) BPCM Status [" + String(BUILD_TAG) + "]</h3>";
+  content += "<h3>Fiat 500e (2020+) BPCM Status [v2.2]</h3>";
 
   content += "<h4>Emulator Contactor Cmd State: ";
   switch (cmd_state) {
@@ -731,7 +758,8 @@ String Fiat500eBattery::get_uds_info_html() {
       content += "CLOSED HOLD (0x1D8)";
       break;
   }
-  content += " | Close TX: " + String(tx_close_req_count) + "</h4>";
+  content += " | Close TX: " + String(tx_close_req_count) + " | 1D8 MaxGap: " + String(dbg_1d8_max_gap_ms) +
+             "ms (late:" + String(dbg_1d8_late_cnt) + ")</h4>";
 
   content += "<h4>BPCM Physical Contactor State (0x150): ";
   if (hv_state_150 == BPCM_CONT_OPEN_IDLE) {
@@ -755,11 +783,12 @@ String Fiat500eBattery::get_uds_info_html() {
   float i150 = (hv_current_150_raw >= 1 && hv_current_150_raw <= 10241)
                    ? (static_cast<int32_t>(hv_current_150_raw) - HV_CURR_150_OFFSET_DA) / 10.0f
                    : 0.0f;
-  char raw150_str[32];
-  snprintf(raw150_str, sizeof(raw150_str), "%02X %02X %02X %02X %02X %02X %02X %02X",
-           raw_150[0], raw_150[1], raw_150[2], raw_150[3], raw_150[4], raw_150[5], raw_150[6], raw_150[7]);
   content += "<h4>0x150 HV Stack: " + String(v150, 1) + " V | " + String(i150, 1) + " A (Mode=" + String(hv_mode_150) +
-             ", State=0x" + String(hv_state_150, HEX) + ") [" + String(raw150_str) + "]</h4>";
+             ", State=0x" + String(hv_state_150, HEX) + ") [" + hex8_str(raw_150) + "]</h4>";
+  content += "<h4>0x1D0 Safety: [" + hex8_str(dbg_raw_1d0) + "] | 0x151: [" + hex8_str(dbg_raw_151) + "] | 0x0E0: [" +
+             hex8_str(dbg_raw_0e0) + "]</h4>";
+  content += "<h4>0x307 Temps (C): " + String(temps_307_c[0]) + ", " + String(temps_307_c[1]) + ", " +
+             String(temps_307_c[2]) + ", " + String(temps_307_c[3]) + ", " + String(temps_307_c[4]) + "</h4>";
   content += "<h4>0x220 Live Cell mV: " + String(bcast_cell_v_220_mV[0]) + " / " + String(bcast_cell_v_220_mV[1]) +
              " / " + String(bcast_cell_v_220_mV[2]) + " mV</h4>";
   content += "<h4>0x2C6 Current Limits: " + String(curr_lim_2c6_dA[0] / 10.0f, 1) + " A / " +
