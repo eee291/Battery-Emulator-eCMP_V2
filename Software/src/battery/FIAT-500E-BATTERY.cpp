@@ -53,9 +53,9 @@ void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, 
   TX_1D8.data.u8[0] = 0x00;
   TX_1D8.data.u8[1] = cmd_b1;
   TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
-  TX_1D8.data.u8[3] = 0x02;  // FIX: HCP RUN Mode (Fixes U059400/U029300)
+  TX_1D8.data.u8[3] = 0x00; // Restored to v2.2 logic
   TX_1D8.data.u8[4] = 0x00;
-  TX_1D8.data.u8[5] = static_cast<uint8_t>(((counter & 0x0F) << 4) | 0x01); // FIX: Non-zero low bit
+  TX_1D8.data.u8[5] = static_cast<uint8_t>((counter & 0x0F) << 4); // Restored to v2.2 logic
   TX_1D8.data.u8[6] = crc8_sae_j1850(TX_1D8.data.u8, 6);
   TX_1D8.data.u8[7] = 0x00;
 }
@@ -68,8 +68,7 @@ void Fiat500eBattery::apply_e2e_340(uint8_t counter, bool hv_bus_active) {
 }
 
 void Fiat500eBattery::apply_e2e_3d2(uint8_t counter, bool hv_bus_active) {
-  // FIX: Calculate voltage if we are REQUESTING close OR if we are already closed
-  // This prevents "Implausible Data" (U148600) during the Precharge request phase.
+  // ONLY CHANGE: Use req_close instead of contactors_closed to prevent U148600
   bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
   
   uint16_t v9 = 0;
@@ -741,7 +740,7 @@ String Fiat500eBattery::get_uds_info_html() {
   String content;
   content.reserve(3600);
 
-  content += "<h3>Fiat 500e (2020+) BPCM Status [v2.2-Fixed]</h3>";
+  content += "<h3>Fiat 500e (2020+) BPCM Status [v2.2-VoltageOnly]</h3>";
 
   content += "<h4>Emulator Contactor Cmd State: ";
   switch (cmd_state) {
