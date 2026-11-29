@@ -485,92 +485,103 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
 #if FIAT500E_SIMULATE_VEHICLE
   if (next_tx_10ms == 0) {
     next_tx_10ms = currentMillis;
-    next_tx_20ms_e2e_a = currentMillis + 4;
-    next_tx_20ms_e2e_b = currentMillis + 14;
-    next_tx_20ms_misc = currentMillis + 8;
-    next_tx_100ms_a = currentMillis + 22;
-    next_tx_100ms_b = currentMillis + 42;
-    next_tx_100ms_c = currentMillis + 62;
-    next_tx_100ms_d = currentMillis + 82;
-    next_tx_500ms_nm = currentMillis + 50;
   }
 
-  // Priority 1 — 10 ms: 0x1D8 (E2E, 30ms timeout) + 0x1D7
+  // Strict 10 ms slot-based scheduler: max 3 frames/tick to prevent MCP2515 TX buffer drops!
   if (timer_due(currentMillis, next_tx_10ms, 10)) {
-    counter_1d8 = (counter_1d8 + 1) & 0x0F;
     bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
     uint8_t cmd_2bit = req_close ? 3 : 1;
     uint8_t veh_st = hv_bus_active ? 2 : 1;
 
+    // Frame 1 (every 10 ms): 0x1D8 (E2E, 30ms timeout)
+    counter_1d8 = (counter_1d8 + 1) & 0x0F;
     if (req_close) {
       tx_close_req_count++;
     }
     pack_and_sign_1d8(cmd_2bit, veh_st, counter_1d8);
     transmit_can_frame(&TX_1D8);
 
-    TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
-    transmit_can_frame(&TX_1D7);
-  }
+    // Frame 2 (alternating 20 ms): 0x3D2 on even ticks, 0x340 on odd ticks
+    if ((tx_slot & 1) == 0) {
+      counter_3d2 = (counter_3d2 + 1) & 0x0F;
+      apply_e2e_3d2(counter_3d2, hv_bus_active);
+      transmit_can_frame(&TX_3D2);
+    } else {
+      counter_340 = (counter_340 + 1) & 0x0F;
+      apply_e2e_340(counter_340, hv_bus_active);
+      transmit_can_frame(&TX_340);
+    }
 
-  // Priority 2a — 20 ms E2E frames: 0x340 (PIM1) + 0x3FD (ESC)
-  if (timer_due(currentMillis, next_tx_20ms_e2e_a, 20)) {
-    counter_340 = (counter_340 + 1) & 0x0F;
-    apply_e2e_340(counter_340, hv_bus_active);
-    transmit_can_frame(&TX_340);
-    counter_3fd = (counter_3fd + 1) & 0x0F;
-    apply_e2e_3fd(counter_3fd);
-    transmit_can_frame(&TX_3FD);
-  }
+    // Frame 3 (50 ms cycle across slots 0..4, repeated on 5..9): fast non-E2E & 0x3FD
+    switch (tx_slot % 5) {
+      case 0:
+        transmit_can_frame(&TX_3EE);  // 50 ms (< 90 ms timeout in 0x0E29A0)
+        break;
+      case 1:
+        TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
+        transmit_can_frame(&TX_1D7);  // 50 ms
+        break;
+      case 2:
+        counter_3fd = (counter_3fd + 1) & 0x0F;
+        apply_e2e_3fd(counter_3fd);
+        transmit_can_frame(&TX_3FD);  // 50 ms E2E
+        break;
+      case 3:
+        TX_15A.data.u8[0] = 0x02;
+        TX_15A.data.u8[1] = req_close ? 0x33 : 0x11;
+        transmit_can_frame(&TX_15A);  // 50 ms
+        break;
+      case 4:
+        transmit_can_frame(&TX_3D1);  // 50 ms
+        break;
+    }
 
-  // Priority 2b — 20 ms E2E frame: 0x3D2 (PIM2, 50ms timeout) + 0x15A
-  if (timer_due(currentMillis, next_tx_20ms_e2e_b, 20)) {
-    counter_3d2 = (counter_3d2 + 1) & 0x0F;
-    apply_e2e_3d2(counter_3d2, hv_bus_active);
-    transmit_can_frame(&TX_3D2);
-
-    bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-    TX_15A.data.u8[0] = 0x02;
-    TX_15A.data.u8[1] = req_close ? 0x33 : 0x11;
-    transmit_can_frame(&TX_15A);
-  }
-
-  // Priority 3 — 20 ms non-E2E: 0x108 + 0x301 + 0x3D1 + 0x3EE (90ms timeout in 0x0E29A0 -> U188500!)
-  if (timer_due(currentMillis, next_tx_20ms_misc, 20)) {
-    transmit_can_frame(&TX_108);
+    // Frame 4 (100 ms cycle across slots 0..9): 1 slow frame per tick
+    switch (tx_slot % 10) {
+      case 0:
+        transmit_can_frame(&TX_108);
+        break;
+      case 1:
 #if FIAT500E_SEND_EXTRA_IDS
-    transmit_can_frame(&TX_301);
+        transmit_can_frame(&TX_301);
 #endif
-    transmit_can_frame(&TX_3D1);
-    transmit_can_frame(&TX_3EE);
-  }
-
-  // Priority 4 — 100 ms slots
-  if (timer_due(currentMillis, next_tx_100ms_a, 100)) {
-    transmit_can_frame(&TX_212);
-    transmit_can_frame(&TX_38C);
+        break;
+      case 2:
+        transmit_can_frame(&TX_212);
+        break;
+      case 3:
+        transmit_can_frame(&TX_38C);
+        break;
+      case 4:
+        transmit_can_frame(&TX_39E);
+        break;
+      case 5:
+        transmit_can_frame(&TX_3E0);
+        break;
+      case 6:
+        transmit_can_frame(&TX_5A8);
+        break;
+      case 7:
 #if FIAT500E_SEND_0B4
-    transmit_can_frame(&TX_0B4);
+        transmit_can_frame(&TX_0B4);
 #endif
-  }
-  if (timer_due(currentMillis, next_tx_100ms_b, 100)) {
-    transmit_can_frame(&TX_39E);
-  }
-  if (timer_due(currentMillis, next_tx_100ms_c, 100)) {
-    transmit_can_frame(&TX_3E0);
-  }
-  if (timer_due(currentMillis, next_tx_100ms_d, 100)) {
-    transmit_can_frame(&TX_5A8);
+        break;
+      case 8:
 #if FIAT500E_SEND_EXTRA_IDS
-    transmit_can_frame(&TX_5EE);
+        transmit_can_frame(&TX_5EE);
 #endif
-  }
+        break;
+      case 9:
+#if FIAT500E_SEND_EXTRA_IDS
+        if ((tx_slot / 10) == 0) {
+          transmit_can_frame(&TX_655);  // 500 ms NM keep-alive
+        }
+#endif
+        break;
+    }
 
-  // Priority 5 — 500 ms CAN Network Management keep-alive (0x655)
-#if FIAT500E_SEND_EXTRA_IDS
-  if (timer_due(currentMillis, next_tx_500ms_nm, 500)) {
-    transmit_can_frame(&TX_655);
+    tx_slot = (tx_slot + 1) % 50;
   }
-#endif
 #endif
 }
 
