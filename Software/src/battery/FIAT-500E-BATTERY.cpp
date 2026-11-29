@@ -4,13 +4,19 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
-// Live diagnostics (file-scope static so FIAT-500E-BATTERY.h does not need editing)
+// Live diagnostics
 static uint8_t dbg_raw_0e0[8] = {0};
 static uint8_t dbg_raw_151[8] = {0};
 static uint8_t dbg_raw_1d0[8] = {0};
 static unsigned long dbg_last_1d8_ms = 0;
 static uint16_t dbg_1d8_max_gap_ms = 0;
 static uint32_t dbg_1d8_late_cnt = 0;
+
+// DID 0xA004 (HV Activation / Transport / Service Mode)
+static uint8_t uds_a004_raw = 0xFF;
+static bool uds_a004_seen = false;
+static uint8_t uds_a004_len = 0;
+static uint8_t uds_a004_bytes[8] = {0};
 
 static inline uint16_t be16(const uint8_t* d, uint8_t i) {
   return static_cast<uint16_t>((static_cast<uint16_t>(d[i]) << 8) | d[i + 1]);
@@ -53,9 +59,9 @@ void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, 
   TX_1D8.data.u8[0] = 0x00;
   TX_1D8.data.u8[1] = cmd_b1;
   TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
-  TX_1D8.data.u8[3] = 0x00; // Restored to v2.2 logic
+  TX_1D8.data.u8[3] = 0x00;
   TX_1D8.data.u8[4] = 0x00;
-  TX_1D8.data.u8[5] = static_cast<uint8_t>((counter & 0x0F) << 4); // Restored to v2.2 logic
+  TX_1D8.data.u8[5] = static_cast<uint8_t>((counter & 0x0F) << 4);
   TX_1D8.data.u8[6] = crc8_sae_j1850(TX_1D8.data.u8, 6);
   TX_1D8.data.u8[7] = 0x00;
 }
@@ -68,11 +74,8 @@ void Fiat500eBattery::apply_e2e_340(uint8_t counter, bool hv_bus_active) {
 }
 
 void Fiat500eBattery::apply_e2e_3d2(uint8_t counter, bool hv_bus_active) {
-  // ONLY CHANGE: Use req_close instead of contactors_closed to prevent U148600
-  bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-  
   uint16_t v9 = 0;
-  if (req_close) {
+  if (contactors_closed) {
     uint16_t pack_v = (hv_voltage_150_raw > 0) ? static_cast<uint16_t>((hv_voltage_150_raw + 1800) / 10) : 381;
     v9 = (pack_v > 175) ? static_cast<uint16_t>((pack_v - 175) & 0x01FF) : 0;
   }
@@ -195,19 +198,30 @@ void Fiat500eBattery::setup(void) {
 #if FIAT500E_POLL_CELL_DIDS
 #if FIAT500E_PACK_VARIANT == 1
   static const uint16_t pid_scan_list[] = {0xA100, 0xA101, 0xA102, 0xA103, 0xA104,
-                                           0xA105, 0xA106, 0xA107, 0xA108, 0xA029};
+                                           0xA105, 0xA106, 0xA107, 0xA108, 0xA004, 0xA029};
 #else
   static const uint16_t pid_scan_list[] = {0xA100, 0xA101, 0xA102, 0xA103, 0xA104,
-                                           0xA105, 0xA106, 0xA107, 0xA029};
+                                           0xA105, 0xA106, 0xA107, 0xA004, 0xA029};
 #endif
 #else
-  static const uint16_t pid_scan_list[] = {0xA029};
+  // Polls 0xA004 (HV Mode / Transport Lock) and 0xA029 (SOH + Capacity)
+  static const uint16_t pid_scan_list[] = {0xA004, 0xA029};
 #endif
   set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
 }
 
 uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) {
   (void)value;
+
+  // DID 0xA004: HV System Activation / Transport / Service Mode
+  if (pid == 0xA004 && data != nullptr && length >= 1) {
+    uds_a004_raw = data[0];
+    uds_a004_len = (length > sizeof(uds_a004_bytes)) ? sizeof(uds_a004_bytes) : static_cast<uint8_t>(length);
+    memcpy(uds_a004_bytes, data, uds_a004_len);
+    uds_a004_seen = true;
+    return 0;
+  }
+
   if (pid >= 0xA100 && pid <= 0xA108 && data != nullptr) {
     uint8_t base = static_cast<uint8_t>((pid - 0xA100) * 12);
     for (uint8_t i = 0; i < 12 && (base + i) < NUMBER_OF_CELLS; i++) {
@@ -526,6 +540,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     uint8_t cmd_2bit = req_close ? 3 : 1;
     uint8_t veh_st = req_close ? 2 : 1;
 
+    // 10 ms: 0x1D8 (E2E) + 0x1D7
     counter_1d8 = (counter_1d8 + 1) & 0x0F;
     if (req_close) {
       tx_close_req_count++;
@@ -536,6 +551,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
     TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
     transmit_can_frame(&TX_1D7);
 
+    // 20 ms alternating halves
     if ((tx_slot & 1) == 0) {
       counter_3d2 = (counter_3d2 + 1) & 0x0F;
       apply_e2e_3d2(counter_3d2, hv_bus_active);
@@ -562,6 +578,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
 #endif
     }
 
+    // 100 ms slow frames
     switch (tx_slot % 10) {
       case 0:
         transmit_can_frame(&TX_212);
@@ -738,9 +755,9 @@ static String hex8_str(const uint8_t* d) {
 
 String Fiat500eBattery::get_uds_info_html() {
   String content;
-  content.reserve(3600);
+  content.reserve(3800);
 
-  content += "<h3>Fiat 500e (2020+) BPCM Status [v2.2-VoltageOnly]</h3>";
+  content += "<h3>Fiat 500e (2020+) BPCM Status [v2.3]</h3>";
 
   content += "<h4>Emulator Contactor Cmd State: ";
   switch (cmd_state) {
@@ -768,6 +785,26 @@ String Fiat500eBattery::get_uds_info_html() {
   }
   content += " | Closed: " + String(contactors_closed ? "YES" : "NO") + "</h4>";
 
+  // DID 0xA004 Mode Display
+  if (uds_a004_seen) {
+    char a004_hex[32] = {0};
+    for (uint8_t i = 0; i < uds_a004_len && i < 8; i++) {
+      char b[4];
+      snprintf(b, sizeof(b), "%02X ", uds_a004_bytes[i]);
+      strcat(a004_hex, b);
+    }
+    if (uds_a004_raw == 0x00) {
+      content += "<h4><b>HV Mode (DID 0xA004): 0x00 - LOCKED / DISABLED (Transport/Service Mode Active!) [" +
+                 String(a004_hex) + "]</b></h4>";
+    } else if (uds_a004_raw == 0x01) {
+      content += "<h4>HV Mode (DID 0xA004): 0x01 - UNLOCKED / ACTIVE [" + String(a004_hex) + "]</h4>";
+    } else {
+      content += "<h4>HV Mode (DID 0xA004): 0x" + String(uds_a004_raw, HEX) + " [" + String(a004_hex) + "]</h4>";
+    }
+  } else {
+    content += "<h4>HV Mode (DID 0xA004): Polling...</h4>";
+  }
+
   if (has_hvil_dtc) {
     content += "<h4><b>FAULT: HVIL Interlock Open (P0A0A / P0A0C)! Close HVIL loop to enable contactors.</b></h4>";
   }
@@ -792,7 +829,10 @@ String Fiat500eBattery::get_uds_info_html() {
              " / " + String(bcast_cell_v_220_mV[2]) + " mV</h4>";
   content += "<h4>0x2C6 Current Limits: " + String(curr_lim_2c6_dA[0] / 10.0f, 1) + " A / " +
              String(curr_lim_2c6_dA[1] / 10.0f, 1) + " A</h4>";
-  content += "<h4>0x305 Power Limits (kW): " + String(limit_305_raw[0] * 0.5f, 1) + ", " + String(limit_305_raw[1] * 0.5f, 1) + ", " + String(limit_305_raw[2] * 0.5f, 1) + ", " + String(limit_305_raw[3] * 0.5f, 1) + ", " + String(limit_305_raw[4] * 0.5f, 1) + ", " + String(limit_305_raw[5] * 0.5f, 1) + "</h4>";
+  content += "<h4>0x305 Power Limits (kW): " + String(limit_305_raw[0] * 0.5f, 1) + ", " +
+             String(limit_305_raw[1] * 0.5f, 1) + ", " + String(limit_305_raw[2] * 0.5f, 1) + ", " +
+             String(limit_305_raw[3] * 0.5f, 1) + ", " + String(limit_305_raw[4] * 0.5f, 1) + ", " +
+             String(limit_305_raw[5] * 0.5f, 1) + "</h4>";
   content += "<h4>0x306 SOC: Fine=" + String(soc_fine_raw) + "/4095 | Coarse=" + String(soc_coarse_raw) +
              "/255 | Display=" + String(soc_display_raw) + "/255 | B2=" + String(soh_306_b2_raw) + "</h4>";
   content += "<h4>0x356 Cutoff Limits: PackV=" + String(bcast_pack_v_356_V[0]) + "V/" + String(bcast_pack_v_356_V[1]) +
