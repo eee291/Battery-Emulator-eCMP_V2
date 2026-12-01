@@ -22,7 +22,7 @@ class Fiat500eBattery : public UdsCanBattery {
   virtual void handle_incoming_can_frame(CAN_frame rx_frame);
   virtual void update_values();
   virtual void transmit_can(unsigned long currentMillis);
-  static constexpr const char* Name = "Fiat 500e (2020+) battery";
+  static constexpr const char* Name = "Fiat 500e (2020+) 43.8kWh";
 
   // Runs manufacturer clear sequence with contactors open:
   //   10 03 -> 31 01 03 11 01 -> 31 01 03 12 01 -> 14 FF FF FF -> 10 01
