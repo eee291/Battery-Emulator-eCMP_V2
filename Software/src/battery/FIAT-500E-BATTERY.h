@@ -5,7 +5,7 @@
 #include "UdsCanBattery.h"
 
 // 0 = (raw - zero_offset), 1 = (zero_offset - raw). BE convention: + = charge, - = discharge
-#define FIAT500E_INVERT_CURRENT 0
+#define FIAT500E_INVERT_CURRENT 1
 
 class Fiat500eBattery : public UdsCanBattery {
  public:
