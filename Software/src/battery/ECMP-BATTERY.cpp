@@ -4,6 +4,17 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
+// ============================================================================
+// MINIMAL CAR-TX TEST SWITCHES
+// With all 4 commented out, ONLY 6 core frames are sent (~57 fps, zero 10ms frames!):
+//   0x27A (50ms), 0x342 (40ms), 0x448 (100ms), 0x382 (100ms), 0x552 (1000ms), 0x786 (1000ms)
+// Uncomment one group at a time ONLY if contactors refuse to close or drop to Level 3!
+// ============================================================================
+//#define TX_ADD_VCU_EXTRA     // +8 VCU frames (398, 3E2, 402, 422, 458, 482, 4D1, 4F1)
+//#define TX_ADD_OBC           // +4 OBC frames (441, 531, 541, 551)
+//#define TX_ADD_MCU_CMM       // +3 MCU/CMM frames (1F8, 186, 526)
+//#define TX_ADD_LEGACY_EXTRA  // +15 extra 600e frames (17B, 12D, 2E2, 428, 0A6, 281, 31D, 31E, 501, 586, 0AE, 591, 5A6, 5C6, 55F)
+
 // Store up to 16 unique live JDD fault codes broadcast from BMS on 0x774
 static constexpr uint8_t MAX_JDD_DTCS = 16;
 static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
@@ -27,7 +38,9 @@ static constexpr CAN_frame ECMP_UV_RESET_PROGRESS = {.FD = false, .ext_ID = fals
 static constexpr CAN_frame ECMP_CLEAR_DTCS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x14, 0xFF, 0xFF, 0xFF}};
 static constexpr CAN_frame ECMP_DIAG_STOP = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x10, 0x01}};
 static constexpr CAN_frame ECMP_ECU_RESET_SOFT = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x11, 0x03}};
+#ifdef TX_ADD_LEGACY_EXTRA
 static constexpr CAN_frame TX_55F = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x55F, .data = {0x82}};
+#endif
 
 static void log_reset_step(const char* label, const CAN_frame& rx) {
   char buf[32];
@@ -57,7 +70,6 @@ static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t count
 }
 
 void EcmpBattery::update_values() {
-  // Auto-sizes 102S (54 kWh eCMP v2), 96S (82 kWh STLA Medium e-3008), or 108S from 0x583
   if (NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY >= 80 && NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY <= MAX_AMOUNT_CELLS) {
     datalayer_battery->info.number_of_cells = NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY;
     datalayer_battery->info.max_design_voltage_dV =
@@ -70,7 +82,6 @@ void EcmpBattery::update_values() {
     datalayer_battery->status.real_soc = HV_BATT_SOC * 10;
   }
 
-  // Real SOH: prefer verified UDS 0xDF49 (0.1%), fallback to broadcast 0x5B5 second 12 bits (* 0.03%)
   if (pid_soh_pack > 0 && pid_soh_pack <= 1000) {
     datalayer_battery->status.soh_pptt = pid_soh_pack * 10;
   } else if (soh_5b5_pptt > 0 && soh_5b5_pptt <= 10000) {
@@ -218,6 +229,21 @@ String EcmpBattery::get_uds_info_html() {
 
   content << "<h3>Stellantis eCMP v2 / STLA (TBMU) Status</h3>";
 
+  content << "<h4>TX Profile: Core6";
+#ifdef TX_ADD_VCU_EXTRA
+  content << " +VCU";
+#endif
+#ifdef TX_ADD_OBC
+  content << " +OBC";
+#endif
+#ifdef TX_ADD_MCU_CMM
+  content << " +MCU";
+#endif
+#ifdef TX_ADD_LEGACY_EXTRA
+  content << " +LEGACY";
+#endif
+  content << "</h4>";
+
   content << "<h4>Emulator Contactor Cmd State: ";
   switch (cmd_state) {
     case CMD_IDLE: content << "IDLE (Open)"; break;
@@ -325,7 +351,6 @@ String EcmpBattery::get_uds_info_html() {
 
 void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   // Pause Car-TX for 50ms whenever 0x694 starts a multi-frame ISO-TP response (e.g. Read DTC 59 02!)
-  // so 1ms Consecutive Frames (21, 22, 23...) never collide with the 5ms Car-TX loop!
   if (rx_frame.ID == 0x694 && rx_frame.DLC >= 2 && (rx_frame.data.u8[0] & 0xF0) == 0x10) {
     isotp_quiet_until_ms = millis() + 50;
   }
@@ -709,8 +734,10 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
-  static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle — exact match to working 247ce62)
+  static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle)
+#ifdef TX_ADD_LEGACY_EXTRA
   static uint8_t sec_counter = 0;
+#endif
   static unsigned long first_rx_ms = 0;
 
   if (datalayer_battery->status.CAN_battery_still_alive == 0) {
@@ -718,7 +745,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
       previousMillis100 = currentMillis;
       transmit_can_frame(&TX_786);
-      transmit_can_frame(&TX_591);
     }
     return;
   }
@@ -803,15 +829,15 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  // Never assert hv_bus_active (0x186 B2=0x01) during PRECHARGE — only in CLOSED_HOLD or IDLE turn-off weld check!
   bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) ||
                        (cmd_state == CMD_IDLE && HV_BATT_REAL_VOLT_HD > 200);
+  (void)hv_bus_active;
 
   if (!reset_active) {
     transmit_uds_can(currentMillis);
   }
 
-  // 250 ms UDS reset state machines (Car-TX keeps running in clean CMD_IDLE!)
+  // 250 ms UDS reset state machines
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
@@ -944,13 +970,15 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Exact working 247ce62 5 ms Micro-Slice Scheduler (max 3-4 frames per 5ms tick!)
+  // 5 ms Micro-Slice Scheduler (Core 6 frames by default: 27A, 342, 448, 382, 552, 786)
   if (currentMillis - previousMillis10 >= 5) {
     previousMillis10 = currentMillis;
     slice_5ms = (slice_5ms + 1) % 200;
 
     if ((slice_5ms & 1) == 0) {
       counter_10ms = (counter_10ms + 1) & 0x0F;
+
+#ifdef TX_ADD_MCU_CMM
       if (hv_bus_active) {
         TX_186.data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x43, 0x80};
         TX_1F8.data = {0x00, 0x00, 0xA0, 0x14, 0x7F, 0xFC, 0x01, 0x00};
@@ -965,13 +993,17 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       apply_psa_checksum(TX_186, 0, counter_10ms, false);
       transmit_can_frame(&TX_1F8);
       transmit_can_frame(&TX_186);
+#endif
 
       if ((slice_5ms % 4) == 2) {
+#ifdef TX_ADD_LEGACY_EXTRA
         counter_20ms = (counter_20ms + 1) & 0x0F;
         apply_psa_checksum(TX_12D, 0, counter_20ms, true);
         transmit_can_frame(&TX_12D);
         transmit_can_frame(&TX_2E2);
+#endif
       } else if ((slice_5ms % 8) == 0) {
+        // CORE #1 (40 ms): 0x342 VCU Powertrain Ready
         counter_40ms = (counter_40ms + 1) & 0x0F;
         if (cmd_state == CMD_IDLE) {
           TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
@@ -983,14 +1015,19 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         apply_psa_checksum(TX_342, 0, counter_40ms, false);
         transmit_can_frame(&TX_342);
       } else if ((slice_5ms % 8) == 4) {
+#ifdef TX_ADD_LEGACY_EXTRA
         apply_psa_checksum(TX_428, 0, counter_40ms, false);
         transmit_can_frame(&TX_428);
+#endif
       }
     } else {
+#ifdef TX_ADD_LEGACY_EXTRA
       apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       transmit_can_frame(&TX_17B);
+#endif
 
       if ((slice_5ms % 10) == 5) {
+        // CORE #2 (50 ms): 0x27A Wakeup / Ignition State
         if (cmd_state == CMD_IDLE) {
           TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
         } else if (cmd_state == CMD_WAKE_EDGE) {
@@ -1010,6 +1047,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       uint8_t odd_slot = (slice_5ms / 2) % 10;
       switch (odd_slot) {
         case 0:
+          // CORE #3 (100 ms): 0x448 Primary HV Contactor Command
           counter_100ms = (counter_100ms + 1) & 0x0F;
           if (cmd_state == CMD_IDLE || cmd_state == CMD_WAKE_EDGE) {
             TX_448.data.u8[1] = 0x00;
@@ -1020,10 +1058,17 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           }
           apply_psa_checksum(TX_448, 0, counter_100ms, false);
           transmit_can_frame(&TX_448);
+#ifdef TX_ADD_LEGACY_EXTRA
           transmit_can_frame(&TX_0A6);
+#endif
           break;
         case 1:
+#ifdef TX_ADD_VCU_EXTRA
           TX_398.data.u8[1] = hv_bus_active ? 0x1E : 0x00;
+          apply_psa_checksum(TX_398, 0, counter_100ms, false);
+          transmit_can_frame(&TX_398);
+#endif
+#ifdef TX_ADD_LEGACY_EXTRA
           if (cmd_state == CMD_CLOSED_HOLD) {
             TX_281.data = {0x00, 0x5B, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00};
           } else if (cmd_state == CMD_PRECHARGE_REQ) {
@@ -1031,53 +1076,72 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           } else {
             TX_281.data = {0x00, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
           }
-          apply_psa_checksum(TX_398, 0, counter_100ms, false);
           apply_psa_checksum(TX_281, 0, counter_100ms, false);
-          transmit_can_frame(&TX_398);
           transmit_can_frame(&TX_281);
+#endif
           break;
         case 2:
+#ifdef TX_ADD_VCU_EXTRA
           TX_422.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x10 : 0x00;
           apply_psa_checksum(TX_422, 0, counter_100ms, false);
-          apply_psa_checksum(TX_31D, 7, counter_100ms, true);
           transmit_can_frame(&TX_422);
+#endif
+#ifdef TX_ADD_LEGACY_EXTRA
+          apply_psa_checksum(TX_31D, 7, counter_100ms, true);
           transmit_can_frame(&TX_31D);
+#endif
           break;
         case 3:
+#ifdef TX_ADD_OBC
           apply_psa_checksum(TX_441, 0, counter_100ms, false);
-          apply_psa_checksum(TX_458, 0, counter_100ms, false);
           transmit_can_frame(&TX_441);
+#endif
+#ifdef TX_ADD_VCU_EXTRA
+          apply_psa_checksum(TX_458, 0, counter_100ms, false);
           transmit_can_frame(&TX_458);
+#endif
           break;
         case 4:
+#ifdef TX_ADD_VCU_EXTRA
           TX_4F1.data.u8[5] = hv_bus_active ? 0x20 : 0x00;
           apply_psa_checksum(TX_4D1, 0, counter_100ms, false);
           apply_psa_checksum(TX_4F1, 0, counter_100ms, false);
           transmit_can_frame(&TX_4D1);
           transmit_can_frame(&TX_4F1);
+#endif
           break;
         case 5:
+          // CORE #4 (100 ms): 0x382 BSI Info
+          transmit_can_frame(&TX_382);
+#ifdef TX_ADD_MCU_CMM
           TX_526.data.u8[3] = hv_bus_active ? 0x06 : 0x00;
           transmit_can_frame(&TX_526);
-          transmit_can_frame(&TX_382);
+#endif
           break;
         case 6:
+#ifdef TX_ADD_OBC
           if (cmd_state == CMD_CLOSED_HOLD) {
             TX_541.data = {0x00, 0x39, 0x9C, 0x07, 0xD8, 0x9C, 0x40, 0x00};
           } else {
             TX_541.data = {0x00, 0x00, 0x54, 0x00, 0x10, 0x9C, 0x40, 0x00};
           }
           apply_psa_checksum(TX_541, 0, counter_100ms, false);
-          apply_psa_checksum(TX_31E, 7, counter_100ms, true);
           transmit_can_frame(&TX_541);
+#endif
+#ifdef TX_ADD_LEGACY_EXTRA
+          apply_psa_checksum(TX_31E, 7, counter_100ms, true);
           transmit_can_frame(&TX_31E);
+#endif
           break;
         case 7:
+#ifdef TX_ADD_VCU_EXTRA
           TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
           transmit_can_frame(&TX_3E2);
           transmit_can_frame(&TX_482);
+#endif
           break;
         case 8:
+#ifdef TX_ADD_LEGACY_EXTRA
           if (cmd_state == CMD_CLOSED_HOLD) {
             TX_501.data = {0x00, 0x19, 0xE0, 0x4C, 0xFA, 0x00, 0x00, 0x41};
           } else {
@@ -1088,37 +1152,54 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           apply_psa_checksum(TX_586, 0, counter_100ms, false);
           transmit_can_frame(&TX_501);
           transmit_can_frame(&TX_586);
+#endif
           break;
         case 9:
           if (slice_5ms == 19 || slice_5ms == 119) {
             counter_500ms = (counter_500ms + 1) & 0x0F;
+#ifdef TX_ADD_OBC
             apply_psa_checksum(TX_531, 0, counter_500ms, false);
             transmit_can_frame(&TX_531);
+#endif
+#ifdef TX_ADD_LEGACY_EXTRA
             transmit_can_frame(&TX_0AE);
+#endif
           } else if (slice_5ms == 59) {
             counter_1000ms = (counter_1000ms + 1) & 0x0F;
+#ifdef TX_ADD_VCU_EXTRA
             TX_402.data.u8[4] = 0xE6;
             TX_402.data.u8[6] = (cmd_state == CMD_CLOSED_HOLD) ? 0x22 : 0x00;
             transmit_can_frame(&TX_402);
+#endif
+#ifdef TX_ADD_OBC
             transmit_can_frame(&TX_551);
+#endif
           } else if (slice_5ms == 99) {
+#ifdef TX_ADD_LEGACY_EXTRA
             apply_psa_checksum(TX_5A6, 3, counter_1000ms, false);
             transmit_can_frame(&TX_591);
             transmit_can_frame(&TX_5A6);
+#endif
           } else if (slice_5ms == 159) {
+            // CORE #5 (1000 ms): 0x552 BSI Time/Tick
             ticks_552 += 10;
             TX_552.data.u8[0] = (ticks_552 >> 24) & 0xFF;
             TX_552.data.u8[1] = (ticks_552 >> 16) & 0xFF;
             TX_552.data.u8[2] = (ticks_552 >> 8) & 0xFF;
             TX_552.data.u8[3] = ticks_552 & 0xFF;
             transmit_can_frame(&TX_552);
+#ifdef TX_ADD_LEGACY_EXTRA
             transmit_can_frame(&TX_5C6);
+#endif
           } else if (slice_5ms == 199) {
+            // CORE #6 (1000 ms): 0x786 Network Management Keep-Alive
             transmit_can_frame(&TX_786);
+#ifdef TX_ADD_LEGACY_EXTRA
             if (++sec_counter >= 5) {
               sec_counter = 0;
               transmit_can_frame(&TX_55F);
             }
+#endif
           }
           break;
       }
