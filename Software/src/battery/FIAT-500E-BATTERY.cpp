@@ -345,7 +345,7 @@ uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t
           if (nominal_capacity_dAh >= 500 && nominal_capacity_dAh <= 750)
             set_variant(108, 23800);
           else if (nominal_capacity_dAh >= 1000 && nominal_capacity_dAh <= 1400)
-            set_variant(96, 42000);
+            set_variant(96, 43800);
         }
       }
       break;
