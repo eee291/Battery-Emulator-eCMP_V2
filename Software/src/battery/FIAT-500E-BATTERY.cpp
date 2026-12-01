@@ -412,12 +412,11 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       if (rx_frame.DLC == 8) {
         const uint8_t* d = rx_frame.data.u8;
         memcpy(raw_150, d, 8);
-        bc_contactor_state = d[5] & 0x03;  // 0 = open, 1 = precharging, 2 = closed
+        bc_contactor_state = d[5] & 0x03;
         bc_contactor_state_read = true;
 
         uint16_t raw_i = static_cast<uint16_t>(((d[1] & 0x3F) << 8) | d[2]);
         if (raw_i >= 1 && raw_i <= 10241) {
-          // One-shot startup auto-tare while contactors are physically open (locked for full uptime)
           if (!current_zero_calibrated && bc_contactor_state == 0) {
             if (raw_i >= (CURRENT_NOMINAL_ZERO - CURRENT_TARE_MAX_DRIFT) &&
                 raw_i <= (CURRENT_NOMINAL_ZERO + CURRENT_TARE_MAX_DRIFT)) {
@@ -479,7 +478,7 @@ void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     }
-    case 0x307: {  // Module temperatures only (B4/B5/B6 = min/max/avg); coolant sensors ignored
+    case 0x307: {
       if (rx_frame.DLC == 8) {
         const uint8_t* d = rx_frame.data.u8;
         if (d[4] != 0xFF && d[5] != 0xFF && d[6] != 0xFF) {
@@ -518,7 +517,6 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
   if (timer_due(currentMillis, next_tx_20ms, 20)) {
     e2e_counter = (e2e_counter + 1) & 0x0F;
 
-    // Wait for 0.3 s startup tare (or 5 s fallback) before allowing close
     bool tare_ready = current_zero_calibrated || (currentMillis > 5000);
     cmd_closing = tare_ready && datalayer.system.status.inverter_allows_contactor_closing &&
                   datalayer.system.status.battery_allows_contactor_closing &&
@@ -526,7 +524,7 @@ void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
                   (uds_seq_state == SEQ_IDLE);
 
     F5_0B4.data.u8[1] = cmd_closing ? 0x04 : 0x00;
-    F5_0B4.data.u8[2] = 0x60;  // Power mode 3 = Run (never 2 = sleep)
+    F5_0B4.data.u8[2] = 0x60;
     send_e2e_frame(F5_0B4, 5, 6);
 
     send_e2e_frame(F5_108, 6, 7);
@@ -573,7 +571,6 @@ void Fiat500eBattery::update_values() {
     datalayer_battery->status.voltage_dV = bc_pack_voltage_dV;
   }
 
-  // Report zero while physically open; full 0.1 A auto-tared precision once closed (no deadband)
   bool contactors_closed = (bc_contactor_state_read && bc_contactor_state == 2);
   datalayer_battery->status.current_dA = (bc_current_read && contactors_closed) ? bc_current_dA : 0;
   datalayer_battery->status.active_power_W =
@@ -597,4 +594,156 @@ void Fiat500eBattery::update_values() {
     datalayer_battery->status.max_discharge_power_W = 0;
   }
   if (low_cell_guard) {
-    datalayer_bat
+    datalayer_battery->status.max_discharge_power_W = 0;
+  }
+
+  if (bc_temps_valid) {
+    datalayer_battery->status.temperature_min_dC = static_cast<int16_t>(bc_temp_min_C * 10);
+    datalayer_battery->status.temperature_max_dC = static_cast<int16_t>(bc_temp_max_C * 10);
+  }
+
+  uint16_t umin = 0xFFFF, umax = 0;
+  uint8_t ucnt = 0;
+  for (int i = 0; i < number_of_cells && i < MAX_AMOUNT_CELLS; i++) {
+    uint16_t mv = datalayer_battery->status.cell_voltages_mV[i];
+    if (mv >= 2000 && mv <= 4600) {
+      if (mv < umin) umin = mv;
+      if (mv > umax) umax = mv;
+      ucnt++;
+    }
+  }
+  uds_cells_valid = ucnt;
+  uds_cell_min_mV = (ucnt > 0) ? umin : 0;
+  uds_cell_max_mV = (ucnt > 0) ? umax : 0;
+
+  if (bc_cell_max_mV >= 2000 && bc_cell_max_mV <= 4600)
+    datalayer_battery->status.cell_max_voltage_mV = bc_cell_max_mV;
+  else if (uds_cell_max_mV > 0)
+    datalayer_battery->status.cell_max_voltage_mV = uds_cell_max_mV;
+
+  if (bc_cell_min_mV >= 2000 && bc_cell_min_mV <= 4600)
+    datalayer_battery->status.cell_min_voltage_mV = bc_cell_min_mV;
+  else if (uds_cell_min_mV > 0)
+    datalayer_battery->status.cell_min_voltage_mV = uds_cell_min_mV;
+
+  bool service_disabled = (contactor_enable_read && contactor_enable != 0xFF);
+  if (service_disabled) set_event(EVENT_BATTERY_CAUTION, 4);
+  else clear_event(EVENT_BATTERY_CAUTION);
+
+  if (has_hvil_dtc) set_event(EVENT_HVIL_FAILURE, 1);
+  else clear_event(EVENT_HVIL_FAILURE);
+
+  datalayer.system.status.battery_allows_contactor_closing =
+      (number_of_cells != 0) && !service_disabled && !has_hvil_dtc && !has_crash_or_weld_dtc && !has_iso_dtc;
+}
+
+String Fiat500eBattery::get_uds_info_html() {
+  String content;
+  content.reserve(3000);
+
+  content += "<h3>Fiat 500e (2020+) BPCM Status [" + String(BUILD_TAG) + "]</h3>";
+  content += "<h4>Contactor Cmd: " + String(cmd_closing ? "CLOSE" : "OPEN") + " | State (0x150): ";
+  if (!bc_contactor_state_read) content += "Not received";
+  else if (bc_contactor_state == 0) content += "OPEN (0)";
+  else if (bc_contactor_state == 1) content += "PRECHARGING (1)";
+  else if (bc_contactor_state == 2) content += "CLOSED (2)";
+  else content += "UNKNOWN (" + String(bc_contactor_state) + ")";
+  content += "</h4>";
+
+  if (has_hvil_dtc) content += "<h4><b>FAULT: HVIL Interlock Open!</b></h4>";
+  if (has_crash_or_weld_dtc) content += "<h4><b>WARNING: Crash or Contactor Weld DTC active!</b></h4>";
+  if (has_iso_dtc) content += "<h4><b>WARNING: HV Isolation Fault DTC active!</b></h4>";
+
+  content += "<h4>Pack Variant (A029): ";
+  if (number_of_cells > 0) {
+    content += String(number_of_cells) + "s | Nom: " + String(nominal_capacity_dAh / 10.0f, 1) + " Ah";
+    if (remaining_capacity_dAh > 0) content += " | Rem: " + String(remaining_capacity_dAh / 10.0f, 1) + " Ah";
+    if (bc_cap_est_dAh > 0) content += " | 0x353: " + String(bc_cap_est_dAh / 10.0f, 1) + " Ah";
+  } else {
+    content += "Not identified yet (power blocked)";
+  }
+  content += "</h4>";
+
+  content += "<h4>Service Enable (DID A004): ";
+  if (!contactor_enable_read) content += "Not read yet";
+  else if (contactor_enable == 0xFF) content += "ENABLED (0xFF)";
+  else {
+    char hex[8];
+    snprintf(hex, sizeof(hex), "0x%02X", contactor_enable);
+    content += "<b>DISABLED (" + String(hex) + ")</b>";
+  }
+  content += " | " + a004_log + "</h4>";
+
+  char raw150_str[32];
+  snprintf(raw150_str, sizeof(raw150_str), "%02X %02X %02X %02X %02X %02X %02X %02X",
+           raw_150[0], raw_150[1], raw_150[2], raw_150[3], raw_150[4], raw_150[5], raw_150[6], raw_150[7]);
+  content += "<h4>0x150 HV Stack: " + String(bc_pack_voltage_dV / 10.0f, 1) + " V | " +
+             String(datalayer_battery->status.current_dA / 10.0f, 1) + " A | " +
+             String(datalayer_battery->status.active_power_W) + " W | Tare: " + String(current_zero_offset) +
+             (current_zero_calibrated ? " (locked)" : " (pending)") + " [" + String(raw150_str) + "]</h4>";
+
+  content += "<h4>0x220 Cell Avg / Max / Min: " + String(bc_cell_avg_mV) + " / " + String(bc_cell_max_mV) + " / " +
+             String(bc_cell_min_mV) + " mV</h4>";
+
+  content += "<h4>UDS Per-Cell (A100..A108): ";
+  if (uds_cells_valid > 0) {
+    content += String(uds_cells_valid) + "/" + String(number_of_cells) + " cells | Max / Min: " +
+               String(uds_cell_max_mV) + " / " + String(uds_cell_min_mV) + " mV";
+  } else {
+    content += "Waiting for UDS scan...";
+  }
+  content += "</h4>";
+
+  content += "<h4>0x306 SOC: ";
+  if (bc_soc_read) content += String((bc_soc_raw * 100.0f) / 4080.0f, 2) + "% (" + String(bc_soc_raw) + "/4080)";
+  else content += "Not received";
+  content += " | Low-cell guard: " + String(low_cell_guard ? "ACTIVE" : "inactive") + "</h4>";
+
+  content += "<h4>SOH: " + String(datalayer_battery->status.soh_pptt / 100.0f, 2) + "% (" +
+             String(soh_a330_read ? "A330" : (soh_a029_read ? "A029" : "default")) + ")</h4>";
+
+  content += "<h4>0x305 Charge Limits (short / mid / cont): ";
+  for (int i = 0; i < 3; i++) {
+    int a = (bc_charge_limit_raw[i] <= 250) ? static_cast<int>(bc_charge_limit_raw[i] / 0.6f) : 0;
+    content += String(i ? " / " : "") + String(a) + " A";
+  }
+  content += "</h4><h4>0x305 Discharge Limits (short / mid / cont): ";
+  for (int i = 0; i < 3; i++) {
+    int a = (bc_discharge_limit_raw[i] <= 250) ? static_cast<int>(bc_discharge_limit_raw[i] / 0.6f) : 0;
+    content += String(i ? " / " : "") + String(a) + " A";
+  }
+  content += "</h4>";
+
+  content += "<h4>0x307 Module Temps (min / max / avg): ";
+  if (bc_temps_valid) {
+    content += String(bc_temp_min_C) + " / " + String(bc_temp_max_C) + " / " + String(bc_temp_avg_C) + " &deg;C";
+  } else {
+    content += "Not valid yet";
+  }
+  content += "</h4>";
+
+  content += "<h4>Balancing (0x2C4 / A070): ";
+  if (!bc_balancing_status_read) content += "Not received";
+  else if (bc_balancing_status == 0x04) content += "ACTIVE";
+  else if (bc_balancing_status == 0x01) content += "Idle";
+  else content += "0x" + String(bc_balancing_status, HEX);
+  content += " | Cells: " + (balancing_cells_read ? String(balancing_cells) : String("Not read")) + "</h4>";
+
+  int now = (bc_contactor_state_read && bc_contactor_state == 2) ? 0 : 1;
+  content += "<h4>Isolation A016 (" + String(now == 0 ? "closed" : "open") + "): ";
+  if (iso_valid[now]) {
+    content += String(iso_kohm[now][2]) + " kOhm (HV+ " + String(iso_kohm[now][0]) + " / HV- " +
+               String(iso_kohm[now][1]) + " kOhm)";
+  } else {
+    content += "Not measured yet";
+  }
+  content += " | Lowest Open/Closed: " + (iso_valid[1] ? String(iso_min_kohm[1]) : String("-")) + " / " +
+             (iso_valid[0] ? String(iso_min_kohm[0]) : String("-")) + " kOhm</h4>";
+
+  content += "<h4>Last DTC Clear Reply: " + dtc_clear_log + "</h4>";
+  content += "<h4>BMS Reset / Clear Log: " + reset_log + "</h4>";
+  content += "<h4>Use BMS Reset to open contactors and run 10 03 -> 0311 -> 0312 -> 14 FF FF FF -> 10 01.</h4>";
+
+  return content;
+}
+// === END OF FIAT-500E-BATTERY.cpp ===
