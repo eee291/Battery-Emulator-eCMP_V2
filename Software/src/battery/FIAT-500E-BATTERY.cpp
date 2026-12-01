@@ -1,25 +1,17 @@
 #include "FIAT-500E-BATTERY.h"
+#include <Arduino.h>
 #include "../communication/can/comm_can.h"
 #include "../datalayer/datalayer.h"
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
-// Live diagnostics
-static uint8_t dbg_raw_0e0[8] = {0};
-static uint8_t dbg_raw_151[8] = {0};
-static uint8_t dbg_raw_1d0[8] = {0};
-static unsigned long dbg_last_1d8_ms = 0;
-static uint16_t dbg_1d8_max_gap_ms = 0;
-static uint32_t dbg_1d8_late_cnt = 0;
-
-// DID 0xA004 (HV Activation / Transport / Service Mode)
-static uint8_t uds_a004_raw = 0xFF;
-static bool uds_a004_seen = false;
-static uint8_t uds_a004_len = 0;
-static uint8_t uds_a004_bytes[8] = {0};
-
 static inline uint16_t be16(const uint8_t* d, uint8_t i) {
   return static_cast<uint16_t>((static_cast<uint16_t>(d[i]) << 8) | d[i + 1]);
+}
+
+static inline uint8_t min3_u8(uint8_t a, uint8_t b, uint8_t c) {
+  uint8_t m = (a < b) ? a : b;
+  return (m < c) ? m : c;
 }
 
 static inline bool timer_due(unsigned long now, unsigned long& next_ms, unsigned long period_ms) {
@@ -33,9 +25,9 @@ static inline bool timer_due(unsigned long now, unsigned long& next_ms, unsigned
   return false;
 }
 
-static void log_reset_step(String& log, const char* label, const CAN_frame& rx) {
+static void append_uds_step_log(String& log, const char* label, const CAN_frame& rx) {
   char buf[32];
-  if (rx.data.u8[1] == 0x7F) {
+  if (rx.data.u8[1] == 0x7F && rx.DLC >= 4) {
     snprintf(buf, sizeof(buf), "%s:NRC(%02X) ", label, rx.data.u8[3]);
   } else {
     snprintf(buf, sizeof(buf), "%s:OK(%02X) ", label, rx.data.u8[1]);
@@ -54,76 +46,69 @@ uint8_t Fiat500eBattery::crc8_sae_j1850(const uint8_t* data, uint8_t len) {
   return static_cast<uint8_t>(crc ^ 0xFF);
 }
 
-void Fiat500eBattery::pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, uint8_t counter) {
-  uint8_t cmd_b1 = static_cast<uint8_t>((cmd_2bit & 0x03) | (((cmd_2bit ^ 0x03) & 0x03) << 2));
-  TX_1D8.data.u8[0] = 0x00;
-  TX_1D8.data.u8[1] = cmd_b1;
-  TX_1D8.data.u8[2] = static_cast<uint8_t>((state_b2_hi3 & 0x07) << 5);
-  TX_1D8.data.u8[3] = 0x00;
-  TX_1D8.data.u8[4] = 0x00;
-  TX_1D8.data.u8[5] = static_cast<uint8_t>((counter & 0x0F) << 4);
-  TX_1D8.data.u8[6] = crc8_sae_j1850(TX_1D8.data.u8, 6);
-  TX_1D8.data.u8[7] = 0x00;
+void Fiat500eBattery::send_e2e_frame(CAN_frame& frame, uint8_t counter_byte, uint8_t crc_byte) {
+  frame.data.u8[counter_byte] =
+      static_cast<uint8_t>((frame.data.u8[counter_byte] & 0x0F) | static_cast<uint8_t>(e2e_counter << 4));
+  frame.data.u8[crc_byte] = crc8_sae_j1850(frame.data.u8, crc_byte);
+  transmit_can_frame(&frame);
 }
 
-void Fiat500eBattery::apply_e2e_340(uint8_t counter, bool hv_bus_active) {
-  uint8_t mode_3b = hv_bus_active ? 0x02 : 0x01;
-  uint8_t act_1b = hv_bus_active ? 0x08 : 0x00;
-  TX_340.data.u8[6] = static_cast<uint8_t>(mode_3b | act_1b | ((counter & 0x0F) << 4));
-  TX_340.data.u8[7] = crc8_sae_j1850(TX_340.data.u8, 7);
-}
-
-void Fiat500eBattery::apply_e2e_3d2(uint8_t counter, bool hv_bus_active) {
-  uint16_t v9 = 0;
-  if (contactors_closed) {
-    uint16_t pack_v = (hv_voltage_150_raw > 0) ? static_cast<uint16_t>((hv_voltage_150_raw + 1800) / 10) : 381;
-    v9 = (pack_v > 175) ? static_cast<uint16_t>((pack_v - 175) & 0x01FF) : 0;
+void Fiat500eBattery::set_variant(uint8_t cells, uint32_t capacity_Wh) {
+  number_of_cells = cells;
+  datalayer_battery->info.number_of_cells = cells;
+  datalayer_battery->info.total_capacity_Wh = capacity_Wh;
+  datalayer_battery->info.max_design_voltage_dV =
+      static_cast<uint16_t>((static_cast<uint32_t>(cells) * MAX_CELL_VOLTAGE_MV) / 100UL);
+  datalayer_battery->info.min_design_voltage_dV =
+      static_cast<uint16_t>((static_cast<uint32_t>(cells) * MIN_CELL_VOLTAGE_MV) / 100UL);
+  for (int i = cells; i < MAX_AMOUNT_CELLS; i++) {
+    datalayer_battery->status.cell_voltages_mV[i] = 0;
   }
-
-  uint8_t pim_st_hi3 = hv_bus_active ? (2U << 5) : (1U << 5);
-  uint8_t pim_act_b3 = hv_bus_active ? 0x08U : 0x00U;
-  uint8_t v9_hi1 = static_cast<uint8_t>((v9 >> 8) & 0x01U);
-
-  TX_3D2.data.u8[4] = static_cast<uint8_t>(pim_st_hi3 | pim_act_b3 | v9_hi1);
-  TX_3D2.data.u8[5] = static_cast<uint8_t>(v9 & 0xFFU);
-  TX_3D2.data.u8[6] = static_cast<uint8_t>(0x01U | ((counter & 0x0F) << 4));
-  TX_3D2.data.u8[7] = crc8_sae_j1850(TX_3D2.data.u8, 7);
 }
 
-void Fiat500eBattery::apply_e2e_3fd(uint8_t counter) {
-  TX_3FD.data.u8[6] = static_cast<uint8_t>((TX_3FD.data.u8[6] & 0xF0) | (counter & 0x0F));
-  TX_3FD.data.u8[7] = crc8_sae_j1850(TX_3FD.data.u8, 7);
+void Fiat500eBattery::setup(void) {
+  strncpy(datalayer.system.info.battery_protocol, Name, 63);
+  datalayer.system.info.battery_protocol[63] = '\0';
+
+  datalayer_battery->info.number_of_cells = 0;
+  datalayer_battery->info.total_capacity_Wh = 0;
+  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_WIDE_DV;
+  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_WIDE_DV;
+  datalayer_battery->info.max_cell_voltage_mV = MAX_CELL_VOLTAGE_MV;
+  datalayer_battery->info.min_cell_voltage_mV = MIN_CELL_VOLTAGE_MV;
+  datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
+  datalayer_battery->info.chemistry = battery_chemistry_enum::NMC;
+  datalayer.system.status.battery_allows_contactor_closing = false;
+
+  setup_uds(UDS_REQ_ID, UDS_RSP_ID);
+  static const uint16_t pid_scan_list[] = {
+      DID_NOMINAL_CAPACITY, DID_CONTACTOR_ENABLE, DID_BALANCING, DID_ISOLATION, DID_SOH,
+      0xA100, 0xA101, 0xA102, 0xA103, 0xA104, 0xA105, 0xA106, 0xA107, 0xA108,
+  };
+  set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
 }
 
 void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
-  if (rx.ID != UDS_RSP_ID || rx.DLC < 2) {
+  if (rx.ID != UDS_RSP_ID || rx.DLC < 2)
     return;
-  }
   uint8_t pci = rx.data.u8[0] & 0xF0;
   if (pci == 0x00) {
     uint8_t l = rx.data.u8[0] & 0x0F;
     if (l == 1 && rx.data.u8[1] == 0x54) {
       dtc_clear_log = "CLR:OK(54)";
-      has_hvil_dtc = false;
-      has_crash_or_weld_dtc = false;
-      has_iso_dtc = false;
+      has_hvil_dtc = has_crash_or_weld_dtc = has_iso_dtc = false;
       snoop_len = 0;
       return;
     }
     if (l >= 3 && rx.data.u8[1] == 0x7F && rx.data.u8[2] == 0x14) {
       char buf[32];
-      if (rx.data.u8[3] == 0x78) {
-        snprintf(buf, sizeof(buf), "CLR:PENDING(78)...");
-      } else {
-        snprintf(buf, sizeof(buf), "CLR:NRC(%02X)", rx.data.u8[3]);
-      }
+      snprintf(buf, sizeof(buf), (rx.data.u8[3] == 0x78) ? "CLR:PENDING(78)..." : "CLR:NRC(%02X)", rx.data.u8[3]);
       dtc_clear_log = buf;
       return;
     }
     if (l >= 3 && l <= 7 && rx.data.u8[1] == 0x59 && rx.data.u8[2] == 0x02) {
       memcpy(snoop_buf, &rx.data.u8[1], l);
-      snoop_len = l;
-      snoop_idx = l;
+      snoop_len = snoop_idx = l;
     } else {
       return;
     }
@@ -142,10 +127,8 @@ void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
       uint16_t rem = (snoop_len > snoop_idx) ? (snoop_len - snoop_idx) : 0;
       uint16_t space = sizeof(snoop_buf) - snoop_idx;
       uint8_t n = 7;
-      if (rem < n)
-        n = static_cast<uint8_t>(rem);
-      if (space < n)
-        n = static_cast<uint8_t>(space);
+      if (rem < n) n = static_cast<uint8_t>(rem);
+      if (space < n) n = static_cast<uint8_t>(space);
       if (n > 0) {
         memcpy(&snoop_buf[snoop_idx], &rx.data.u8[1], n);
         snoop_idx += n;
@@ -158,693 +141,460 @@ void Fiat500eBattery::snoop_uds_dtc_response(const CAN_frame& rx) {
   if (snoop_len >= 3 && snoop_idx >= snoop_len) {
     bool hvil = false, crash_weld = false, iso = false;
     for (uint16_t i = 3; i + 3 < snoop_len; i += 4) {
-      uint16_t code16 = static_cast<uint16_t>((static_cast<uint16_t>(snoop_buf[i]) << 8) | snoop_buf[i + 1]);
-      uint8_t st = snoop_buf[i + 3];
-      if ((st & 0x09) != 0) {
-        if (code16 == 0x0A0A || code16 == 0x0A0C || code16 == 0x0A0D ||
-            (code16 >= 0x1AE2 && code16 <= 0x1AE4) || (code16 >= 0x1E73 && code16 <= 0x1E76))
+      uint16_t c = static_cast<uint16_t>((static_cast<uint16_t>(snoop_buf[i]) << 8) | snoop_buf[i + 1]);
+      if ((snoop_buf[i + 3] & 0x09) != 0) {
+        if (c == 0x0A0A || c == 0x0A0C || c == 0x0A0D || (c >= 0x1AE2 && c <= 0x1AE4) || (c >= 0x1E73 && c <= 0x1E76))
           hvil = true;
-        if (code16 == 0x167B || code16 == 0xA73C || code16 == 0x9CE9 || code16 == 0x0AA1 || code16 == 0x0AA4 ||
-            code16 == 0x0A95)
+        if (c == 0x167B || c == 0xA73C || c == 0x9CE9 || c == 0x0AA1 || c == 0x0AA4 || c == 0x0A95)
           crash_weld = true;
-        if (code16 == 0x1E1B || code16 == 0x0AA6 || code16 == 0x0AA7)
+        if (c == 0x1E1B || c == 0x0AA6 || c == 0x0AA7)
           iso = true;
       }
     }
     has_hvil_dtc = hvil;
     has_crash_or_weld_dtc = crash_weld;
     has_iso_dtc = iso;
-    snoop_len = 0;
-    snoop_idx = 0;
+    snoop_len = snoop_idx = 0;
   }
 }
 
-void Fiat500eBattery::setup(void) {
-  strncpy(datalayer.system.info.battery_protocol, Name, 63);
-  datalayer.system.info.battery_protocol[63] = '\0';
+void Fiat500eBattery::handle_uds_seq_rx(const CAN_frame& rx) {
+  if (rx.DLC < 2 || (rx.data.u8[0] & 0xF0) != 0x00)
+    return;
+  uint8_t sid = rx.data.u8[1];
+  if (sid == 0x7F && rx.DLC >= 4 && rx.data.u8[3] == 0x78) {
+    uds_seq_timer_ms = millis();
+    return;
+  }
+  bool is_nrc = (sid == 0x7F);
 
-  datalayer_battery->info.number_of_cells = NUMBER_OF_CELLS;
-  datalayer_battery->info.total_capacity_Wh = NOMINAL_CAPACITY_WH;
-  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_DV;
-  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
-  datalayer_battery->info.max_cell_voltage_mV = MAX_CELL_VOLTAGE_MV;
-  datalayer_battery->info.min_cell_voltage_mV = MIN_CELL_VOLTAGE_MV;
-  datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
-  datalayer_battery->info.chemistry = battery_chemistry_enum::NMC;
+  switch (uds_seq_state) {
+    case SEQ_A004_WAIT_1003:
+      if (sid == 0x50 || is_nrc) {
+        append_uds_step_log(a004_log, "1003", rx);
+        uds_seq_state = is_nrc ? SEQ_IDLE : SEQ_A004_SEND_2E;
+      }
+      break;
+    case SEQ_A004_WAIT_2E:
+      if (sid == 0x6E || is_nrc) {
+        append_uds_step_log(a004_log, "2EA004", rx);
+        if (sid == 0x6E) a004_log += "(power-cycle pack!) ";
+        uds_seq_state = SEQ_A004_SEND_1001;
+      }
+      break;
+    case SEQ_A004_WAIT_1001:
+      if (sid == 0x50 || is_nrc) {
+        append_uds_step_log(a004_log, "1001", rx);
+        uds_seq_state = SEQ_IDLE;
+      }
+      break;
+    case SEQ_CLR_WAIT_1003:
+      if (sid == 0x50 || is_nrc) {
+        append_uds_step_log(reset_log, "1003", rx);
+        uds_seq_state = is_nrc ? SEQ_IDLE : SEQ_CLR_SEND_0311;
+      }
+      break;
+    case SEQ_CLR_WAIT_0311:
+      if (sid == 0x71 || is_nrc) {
+        append_uds_step_log(reset_log, "0311", rx);
+        uds_seq_state = SEQ_CLR_SEND_0312;
+      }
+      break;
+    case SEQ_CLR_WAIT_0312:
+      if (sid == 0x71 || is_nrc) {
+        append_uds_step_log(reset_log, "0312", rx);
+        uds_seq_state = SEQ_CLR_SEND_14FF;
+      }
+      break;
+    case SEQ_CLR_WAIT_14FF:
+      if (sid == 0x54 || is_nrc) {
+        append_uds_step_log(reset_log, "14FF", rx);
+        if (sid == 0x54) has_hvil_dtc = has_crash_or_weld_dtc = has_iso_dtc = false;
+        uds_seq_state = SEQ_CLR_SEND_1001;
+      }
+      break;
+    case SEQ_CLR_WAIT_1001:
+      if (sid == 0x50 || is_nrc) {
+        append_uds_step_log(reset_log, "1001", rx);
+        uds_seq_state = SEQ_IDLE;
+      }
+      break;
+    default:
+      break;
+  }
+}
 
-  datalayer.system.status.battery_allows_contactor_closing = false;
+void Fiat500eBattery::tick_uds_seq(unsigned long currentMillis) {
+  if (uds_seq_state == SEQ_IDLE) {
+    if (user_request_clear_dtcs) {
+      user_request_clear_dtcs = false;
+      reset_log = "CLR: ";
+      uds_seq_state = SEQ_CLR_WAIT_OPEN;
+      uds_seq_timer_ms = currentMillis;
+    } else if (user_request_enable_a004) {
+      user_request_enable_a004 = false;
+      enable_write_attempted = true;
+      a004_log = "A004: ";
+      uds_seq_state = SEQ_A004_WAIT_OPEN;
+      uds_seq_timer_ms = currentMillis;
+    }
+    return;
+  }
 
-  setup_uds(UDS_REQ_ID, UDS_RSP_ID);
-#if FIAT500E_POLL_CELL_DIDS
-#if FIAT500E_PACK_VARIANT == 1
-  static const uint16_t pid_scan_list[] = {0xA100, 0xA101, 0xA102, 0xA103, 0xA104,
-                                           0xA105, 0xA106, 0xA107, 0xA108, 0xA004, 0xA029};
-#else
-  static const uint16_t pid_scan_list[] = {0xA100, 0xA101, 0xA102, 0xA103, 0xA104,
-                                           0xA105, 0xA106, 0xA107, 0xA004, 0xA029};
-#endif
-#else
-  // Polls 0xA004 (HV Mode / Transport Lock) and 0xA029 (SOH + Capacity)
-  static const uint16_t pid_scan_list[] = {0xA004, 0xA029};
-#endif
-  set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
+  unsigned long elapsed = currentMillis - uds_seq_timer_ms;
+  switch (uds_seq_state) {
+    case SEQ_A004_WAIT_OPEN:
+      if ((elapsed >= 600 && bc_contactor_state == 0) || elapsed >= 2000) uds_seq_state = SEQ_A004_SEND_1003;
+      break;
+    case SEQ_A004_SEND_1003:
+      transmit_can_frame(&UDS_EXT_SESSION);
+      uds_seq_state = SEQ_A004_WAIT_1003;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_A004_SEND_2E:
+      transmit_can_frame(&UDS_WRITE_A004_FF);
+      uds_seq_state = SEQ_A004_WAIT_2E;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_A004_SEND_1001:
+      transmit_can_frame(&UDS_DEF_SESSION);
+      uds_seq_state = SEQ_A004_WAIT_1001;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_CLR_WAIT_OPEN:
+      if ((elapsed >= 600 && bc_contactor_state == 0) || elapsed >= 2000) uds_seq_state = SEQ_CLR_SEND_1003;
+      break;
+    case SEQ_CLR_SEND_1003:
+      transmit_can_frame(&UDS_EXT_SESSION);
+      uds_seq_state = SEQ_CLR_WAIT_1003;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_CLR_SEND_0311:
+      transmit_can_frame(&UDS_ROUTINE_0311);
+      uds_seq_state = SEQ_CLR_WAIT_0311;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_CLR_SEND_0312:
+      transmit_can_frame(&UDS_ROUTINE_0312);
+      uds_seq_state = SEQ_CLR_WAIT_0312;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_CLR_SEND_14FF:
+      transmit_can_frame(&UDS_CLEAR_ALL_DTCS);
+      uds_seq_state = SEQ_CLR_WAIT_14FF;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_CLR_SEND_1001:
+      transmit_can_frame(&UDS_DEF_SESSION);
+      uds_seq_state = SEQ_CLR_WAIT_1001;
+      uds_seq_timer_ms = currentMillis;
+      break;
+    case SEQ_A004_WAIT_1003:
+    case SEQ_A004_WAIT_2E:
+    case SEQ_A004_WAIT_1001:
+      if (elapsed >= 1200) {
+        a004_log += "TIMEOUT";
+        uds_seq_state = SEQ_IDLE;
+      }
+      break;
+    case SEQ_CLR_WAIT_14FF:
+      if (elapsed >= 2500) {
+        reset_log += "14FF:TIMEOUT ";
+        uds_seq_state = SEQ_CLR_SEND_1001;
+      }
+      break;
+    case SEQ_CLR_WAIT_1003:
+    case SEQ_CLR_WAIT_0311:
+    case SEQ_CLR_WAIT_0312:
+    case SEQ_CLR_WAIT_1001:
+      if (elapsed >= 1200) {
+        reset_log += "TIMEOUT";
+        uds_seq_state = SEQ_IDLE;
+      }
+      break;
+    default:
+      uds_seq_state = SEQ_IDLE;
+      break;
+  }
 }
 
 uint16_t Fiat500eBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) {
   (void)value;
-
-  // DID 0xA004: HV System Activation / Transport / Service Mode
-  if (pid == 0xA004 && data != nullptr && length >= 1) {
-    uds_a004_raw = data[0];
-    uds_a004_len = (length > sizeof(uds_a004_bytes)) ? sizeof(uds_a004_bytes) : static_cast<uint8_t>(length);
-    memcpy(uds_a004_bytes, data, uds_a004_len);
-    uds_a004_seen = true;
+  if (data == nullptr)
     return 0;
-  }
 
-  if (pid >= 0xA100 && pid <= 0xA108 && data != nullptr) {
-    uint8_t base = static_cast<uint8_t>((pid - 0xA100) * 12);
-    for (uint8_t i = 0; i < 12 && (base + i) < NUMBER_OF_CELLS; i++) {
-      if (static_cast<uint16_t>(i * 2 + 1) < length) {
-        uint16_t mv = be16(data, static_cast<uint8_t>(i * 2));
-        if (mv >= 2500 && mv <= 4500) {
-          cellvoltages_mV[base + i] = mv;
+  switch (pid) {
+    case DID_CONTACTOR_ENABLE:
+      if (length >= 1) {
+        contactor_enable = data[0];
+        contactor_enable_read = true;
+        if (contactor_enable != 0xFF && !enable_write_attempted) {
+          user_request_enable_a004 = true;
         }
       }
+      break;
+    case DID_NOMINAL_CAPACITY:
+      if (length >= 1 && data[0] > 0) {
+        soh_a029_pptt = static_cast<uint16_t>((static_cast<uint32_t>(data[0]) * 10000UL) / 255UL);
+        soh_a029_read = true;
+      }
+      if (length >= 5) {
+        nominal_capacity_dAh = be16(data, 3);
+        if (length >= 7) remaining_capacity_dAh = be16(data, 5);
+        if (number_of_cells == 0) {
+          if (nominal_capacity_dAh >= 500 && nominal_capacity_dAh <= 750)
+            set_variant(108, 23800);
+          else if (nominal_capacity_dAh >= 1000 && nominal_capacity_dAh <= 1400)
+            set_variant(96, 42000);
+        }
+      }
+      break;
+    case DID_ISOLATION:
+      if (length >= 12) {
+        for (int set = 0; set < 2; set++) {
+          const uint8_t* p = data + set * 6;
+          uint16_t total = be16(p, 4);
+          if (total == ISOLATION_NOT_MEASURED || total == 0xFFFF) continue;
+          for (int i = 0; i < 3; i++) iso_kohm[set][i] = be16(p, static_cast<uint8_t>(2 * i));
+          iso_valid[set] = true;
+          if (total < iso_min_kohm[set]) iso_min_kohm[set] = total;
+        }
+      }
+      break;
+    case DID_SOH: {
+      uint16_t last = 0;
+      for (uint16_t i = 0; i + 1 < length; i += 2) {
+        uint16_t v = be16(data, static_cast<uint8_t>(i));
+        if (v > 0 && v <= 1050) last = v;
+      }
+      if (last > 0) {
+        soh_permille = last;
+        soh_a330_read = true;
+      }
+      break;
     }
-    return 0;
+    case DID_BALANCING:
+      if (length >= 27) {
+        balancing_cells = data[26];
+        balancing_cells_read = true;
+      }
+      break;
+    default:
+      if (pid >= DID_CELLS_FIRST && pid <= DID_CELLS_LAST && number_of_cells > 0) {
+        int base = (pid - DID_CELLS_FIRST) * 12;
+        for (int i = 0; i < 12 && (base + i) < number_of_cells; i++) {
+          if (static_cast<uint16_t>(2 * i + 1) < length) {
+            uint16_t mv = be16(data, static_cast<uint8_t>(2 * i));
+            if (mv >= 2000 && mv <= 4600) {
+              datalayer_battery->status.cell_voltages_mV[base + i] = mv;
+            }
+          }
+        }
+      }
+      break;
   }
-
-  if (pid == 0xA029 && data != nullptr && length >= 1) {
-    if (data[0] > 0) {
-      soh_pptt = static_cast<uint16_t>((static_cast<uint32_t>(data[0]) * 10000UL) / 255UL);
-      uds_soh_seen = true;
-    }
-    if (length >= 7) {
-      uds_cap_nom_dAh = be16(data, 3);
-      uds_cap_rem_dAh = be16(data, 5);
-    }
-    return 0;
-  }
-
   return 0;
 }
 
 void Fiat500eBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   if (rx_frame.ID == UDS_RSP_ID && rx_frame.DLC >= 2) {
     snoop_uds_dtc_response(rx_frame);
-  }
-
-  if (!user_request_bms_reset) {
-    if (handle_incoming_uds_can_frame(rx_frame)) {
+    if (uds_seq_state != SEQ_IDLE) {
+      handle_uds_seq_rx(rx_frame);
       return;
     }
+    if (handle_incoming_uds_can_frame(rx_frame))
+      return;
   }
 
   switch (rx_frame.ID) {
-    case ID_BPCM_0E0:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) memcpy(dbg_raw_0e0, rx_frame.data.u8, 8);
-      return;
-
-    case ID_BPCM_151:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) memcpy(dbg_raw_151, rx_frame.data.u8, 8);
-      return;
-
-    case ID_BPCM_SAFETY_1D0:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) memcpy(dbg_raw_1d0, rx_frame.data.u8, 8);
-      return;
-
-    case ID_BPCM_HV_150:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+    case 0x150: {
       if (rx_frame.DLC == 8) {
-        memcpy(raw_150, rx_frame.data.u8, 8);
-        hv_mode_150 = rx_frame.data.u8[0] & 0x03;
-        hv_current_150_raw = static_cast<uint16_t>(((rx_frame.data.u8[1] & 0x3F) << 8) | rx_frame.data.u8[2]);
-        hv_voltage_150_raw = static_cast<uint16_t>(((rx_frame.data.u8[3] & 0x0F) << 8) | rx_frame.data.u8[4]);
-        hv_state_150 = rx_frame.data.u8[5] & 0x1F;
-        hv_150_seen = true;
-        contactors_closed = (hv_state_150 != BPCM_CONT_OPEN_IDLE && hv_state_150 != 0);
-      }
-      return;
+        const uint8_t* d = rx_frame.data.u8;
+        memcpy(raw_150, d, 8);
+        bc_contactor_state = d[5] & 0x03;  // 0 = open, 1 = precharging, 2 = closed
+        bc_contactor_state_read = true;
 
-    case ID_BPCM_CELLV_220:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
-        bcast_cell_v_220_mV[0] = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x1F) << 8) | rx_frame.data.u8[1]);
-        bcast_cell_v_220_mV[1] = static_cast<uint16_t>(((rx_frame.data.u8[2] & 0x1F) << 8) | rx_frame.data.u8[3]);
-        bcast_cell_v_220_mV[2] = static_cast<uint16_t>(((rx_frame.data.u8[4] & 0x1F) << 8) | rx_frame.data.u8[5]);
-      }
-      return;
-
-    case ID_BPCM_CURRLIM_2C6:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
-        curr_lim_2c6_dA[0] = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x0F) << 8) | rx_frame.data.u8[1]);
-        curr_lim_2c6_dA[1] = static_cast<uint16_t>(((rx_frame.data.u8[4] & 0x0F) << 8) | rx_frame.data.u8[5]);
-      }
-      return;
-
-    case ID_BPCM_LIMITS_305:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
-        for (uint8_t i = 0; i < 6; i++) {
-          limit_305_raw[i] = rx_frame.data.u8[1 + i];
-        }
-        limits_305_seen = true;
-      }
-      return;
-
-    case ID_BPCM_SOC_306:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
-        soh_306_b2_raw = rx_frame.data.u8[2];
-        soc_coarse_raw = rx_frame.data.u8[4];
-        soc_display_raw = rx_frame.data.u8[5];
-        soc_fine_raw = static_cast<uint16_t>(((rx_frame.data.u8[6] & 0x0F) << 8) | rx_frame.data.u8[7]);
-      }
-      return;
-
-    case ID_BPCM_TEMPS_307:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
-        const uint8_t byte_map[5] = {0, 1, 4, 5, 6};
-        for (uint8_t i = 0; i < 5; i++) {
-          uint8_t raw = rx_frame.data.u8[byte_map[i]];
-          if (raw > 0 && raw < 0xFF) {
-            temps_307_c[i] = static_cast<int8_t>(static_cast<int16_t>(raw) - 40);
-            temps_307_valid[i] = true;
+        uint16_t raw_i = static_cast<uint16_t>(((d[1] & 0x3F) << 8) | d[2]);
+        if (raw_i >= 1 && raw_i <= 10241) {
+          // One-shot startup auto-tare while contactors are physically open (locked for full uptime)
+          if (!current_zero_calibrated && bc_contactor_state == 0) {
+            if (raw_i >= (CURRENT_NOMINAL_ZERO - CURRENT_TARE_MAX_DRIFT) &&
+                raw_i <= (CURRENT_NOMINAL_ZERO + CURRENT_TARE_MAX_DRIFT)) {
+              current_zero_accum += static_cast<int32_t>(raw_i);
+              current_zero_samples++;
+              if (current_zero_samples >= CURRENT_TARE_SAMPLES) {
+                current_zero_offset = (current_zero_accum + (CURRENT_TARE_SAMPLES / 2)) / CURRENT_TARE_SAMPLES;
+                current_zero_calibrated = true;
+              }
+            }
           }
+#if FIAT500E_INVERT_CURRENT
+          bc_current_dA = static_cast<int16_t>(current_zero_offset - static_cast<int32_t>(raw_i));
+#else
+          bc_current_dA = static_cast<int16_t>(static_cast<int32_t>(raw_i) - current_zero_offset);
+#endif
+          bc_current_read = true;
+        }
+        uint16_t v = static_cast<uint16_t>(((d[3] & 0x0F) << 8) | d[4]);
+        if (v > 0 && v <= 3310) {
+          bc_pack_voltage_dV = static_cast<uint16_t>(v + 1800);
         }
       }
-      return;
-
-    case ID_BPCM_PACKV_356:
+      break;
+    }
+    case 0x220: {
+      if (rx_frame.DLC == 8) {
+        uint16_t avg = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x1F) << 8) | rx_frame.data.u8[1]);
+        uint16_t vmax = static_cast<uint16_t>(((rx_frame.data.u8[2] & 0x1F) << 8) | rx_frame.data.u8[3]);
+        uint16_t vmin = static_cast<uint16_t>(((rx_frame.data.u8[4] & 0x1F) << 8) | rx_frame.data.u8[5]);
+        if (avg >= 2000 && avg <= 4600) bc_cell_avg_mV = avg;
+        if (vmax >= 2000 && vmax <= 4600) bc_cell_max_mV = vmax;
+        if (vmin >= 2000 && vmin <= 4600) bc_cell_min_mV = vmin;
+      }
+      break;
+    }
+    case 0x305: {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
-        uint16_t c1 = static_cast<uint16_t>(((rx_frame.data.u8[0] & 0x0F) << 8) | rx_frame.data.u8[1]);
-        uint16_t c2 = static_cast<uint16_t>(((rx_frame.data.u8[6] & 0x0F) << 8) | rx_frame.data.u8[7]);
-        uint16_t p1 = static_cast<uint16_t>(((rx_frame.data.u8[2] & 0x01) << 8) | rx_frame.data.u8[3]);
-        uint16_t p2 = static_cast<uint16_t>(((rx_frame.data.u8[4] & 0x01) << 8) | rx_frame.data.u8[5]);
-        bcast_cell_v_356_mV[0] = (c1 > 0 && c1 <= 3000) ? static_cast<uint16_t>(c1 + 1500) : 0;
-        bcast_cell_v_356_mV[1] = (c2 > 0 && c2 <= 3000) ? static_cast<uint16_t>(c2 + 1500) : 0;
-        bcast_pack_v_356_V[0] = (p1 > 0 && p1 < 511) ? static_cast<uint16_t>(p1 + 175) : 0;
-        bcast_pack_v_356_V[1] = (p2 > 0 && p2 < 511) ? static_cast<uint16_t>(p2 + 175) : 0;
+        const uint8_t* d = rx_frame.data.u8;
+        bc_charge_limit_raw[0] = d[5];
+        bc_charge_limit_raw[1] = d[1];
+        bc_charge_limit_raw[2] = d[4];
+        bc_discharge_limit_raw[0] = d[3];
+        bc_discharge_limit_raw[1] = d[2];
+        bc_discharge_limit_raw[2] = d[6];
+        bc_limits_read = true;
       }
-      return;
-
-    case UDS_RSP_ID:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (user_request_bms_reset && rx_frame.DLC >= 2) {
-        uint8_t sid = rx_frame.data.u8[1];
-        if (sid == 0x7F && rx_frame.DLC >= 4 && rx_frame.data.u8[3] == 0x78) {
-          bms_reset_step_ticks = 0;
-          return;
-        }
-        bool is_nrc = (sid == 0x7F);
-        if (bms_reset_sm == 1 && (sid == 0x50 || is_nrc)) {
-          log_reset_step(reset_log, "1003", rx_frame);
-          bms_reset_sm = 2;
-          bms_reset_step_ticks = 0;
-        } else if (bms_reset_sm == 3 && (sid == 0x54 || is_nrc)) {
-          log_reset_step(reset_log, "14FF", rx_frame);
-          if (sid == 0x54) {
-            has_hvil_dtc = false;
-            has_crash_or_weld_dtc = false;
-            has_iso_dtc = false;
-          }
-          bms_reset_sm = 4;
-          bms_reset_step_ticks = 0;
-        } else if (bms_reset_sm == 5 && (sid == 0x51 || is_nrc)) {
-          log_reset_step(reset_log, "1103", rx_frame);
-          user_request_bms_reset = false;
-          bms_reset_sm = 0;
-          bms_reset_ticks = 0;
-          bms_reset_step_ticks = 0;
-          cmd_state = CMD_IDLE;
-          state_entered_ms = 0;
-          closed_confirmed_ms = 0;
+      break;
+    }
+    case 0x306: {
+      if (rx_frame.DLC == 8) {
+        bc_soc_coarse_raw = rx_frame.data.u8[4];
+        uint16_t v = be16(rx_frame.data.u8, 6);
+        if ((v & 0x8000) == 0 && (v & 0x0FFF) <= 4080) {
+          bc_soc_raw = v & 0x0FFF;
+          bc_soc_read = true;
         }
       }
-      return;
-
-    case ID_BPCM_107:
-    case ID_BPCM_2C3:
-    case ID_BPCM_2C4:
-    case ID_BPCM_312:
-    case ID_BPCM_352:
-    case ID_BPCM_353:
-    case ID_BPCM_354:
-    case ID_BPCM_3E8:
-    case ID_BPCM_3EA:
-    case ID_BPCM_3EB:
-    case ID_BPCM_3EC:
-    case ID_BPCM_3ED:
-    case ID_BPCM_NM_63F:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      return;
-
+      break;
+    }
+    case 0x307: {  // Module temperatures only (B4/B5/B6 = min/max/avg); coolant sensors ignored
+      if (rx_frame.DLC == 8) {
+        const uint8_t* d = rx_frame.data.u8;
+        if (d[4] != 0xFF && d[5] != 0xFF && d[6] != 0xFF) {
+          bc_temp_min_C = static_cast<int16_t>(d[4]) - 40;
+          bc_temp_max_C = static_cast<int16_t>(d[5]) - 40;
+          bc_temp_avg_C = static_cast<int16_t>(d[6]) - 40;
+          bc_temps_valid = true;
+        }
+      }
+      break;
+    }
+    case 0x2C4:
+      if (rx_frame.DLC == 8) {
+        bc_balancing_status = rx_frame.data.u8[7];
+        bc_balancing_status_read = true;
+      }
+      break;
+    case 0x353:
+      if (rx_frame.DLC == 8) {
+        uint16_t cap = be16(rx_frame.data.u8, 4) & 0x07FF;
+        if (cap > 0 && cap < 2047) bc_cap_est_dAh = cap;
+      }
+      break;
     default:
       break;
   }
 }
 
 void Fiat500eBattery::transmit_can(unsigned long currentMillis) {
-  if (datalayer_battery->status.CAN_battery_still_alive == 0) {
-    cmd_state = CMD_IDLE;
-    state_entered_ms = 0;
-    closed_confirmed_ms = 0;
-  } else {
-    bool want_open = (datalayer.system.status.system_status == FAULT) || user_request_bms_reset ||
-                     has_hvil_dtc || has_crash_or_weld_dtc || has_iso_dtc;
-    if (want_open) {
-      if (cmd_state != CMD_IDLE) {
-        cmd_state = CMD_IDLE;
-        state_entered_ms = currentMillis;
-        closed_confirmed_ms = 0;
-      }
-    } else {
-      if (state_entered_ms == 0) {
-        state_entered_ms = currentMillis;
-      }
-      unsigned long elapsed = currentMillis - state_entered_ms;
-      switch (cmd_state) {
-        case CMD_IDLE:
-          closed_confirmed_ms = 0;
-          if (elapsed >= 3000) {
-            cmd_state = CMD_WAKE_EDGE;
-            state_entered_ms = currentMillis;
-          }
-          break;
-        case CMD_WAKE_EDGE:
-          if (elapsed >= 150) {
-            cmd_state = CMD_PRECHARGE_REQ;
-            state_entered_ms = currentMillis;
-            closed_confirmed_ms = 0;
-          }
-          break;
-        case CMD_PRECHARGE_REQ:
-          if (contactors_closed) {
-            if (closed_confirmed_ms == 0) {
-              closed_confirmed_ms = currentMillis;
-            } else if (currentMillis - closed_confirmed_ms >= 180) {
-              cmd_state = CMD_CLOSED_HOLD;
-              state_entered_ms = currentMillis;
-            }
-          } else if (elapsed >= 3000) {
-            cmd_state = CMD_IDLE;
-            state_entered_ms = currentMillis;
-          }
-          break;
-        case CMD_CLOSED_HOLD:
-          if (!contactors_closed && elapsed >= 500) {
-            cmd_state = CMD_IDLE;
-            state_entered_ms = currentMillis;
-          } else if (contactors_closed) {
-            state_entered_ms = currentMillis;
-          }
-          break;
-      }
-    }
+  if (next_tx_20ms == 0) {
+    next_tx_20ms = currentMillis;
   }
 
-  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD);
+  tick_uds_seq(currentMillis);
 
-  if (datalayer_battery->status.CAN_battery_still_alive != 0 && !user_request_bms_reset) {
+  if (timer_due(currentMillis, next_tx_20ms, 20)) {
+    e2e_counter = (e2e_counter + 1) & 0x0F;
+
+    // Wait for 0.3 s startup tare (or 5 s fallback) before allowing close
+    bool tare_ready = current_zero_calibrated || (currentMillis > 5000);
+    cmd_closing = tare_ready && datalayer.system.status.inverter_allows_contactor_closing &&
+                  datalayer.system.status.battery_allows_contactor_closing &&
+                  (datalayer.system.status.system_status != FAULT) && (number_of_cells != 0) &&
+                  (uds_seq_state == SEQ_IDLE);
+
+    F5_0B4.data.u8[1] = cmd_closing ? 0x04 : 0x00;
+    F5_0B4.data.u8[2] = 0x60;  // Power mode 3 = Run (never 2 = sleep)
+    send_e2e_frame(F5_0B4, 5, 6);
+
+    send_e2e_frame(F5_108, 6, 7);
+
+    F5_1D8.data.u8[4] = cmd_closing ? 0x20 : 0x00;
+    send_e2e_frame(F5_1D8, 6, 7);
+  }
+
+  if (uds_seq_state == SEQ_IDLE) {
     transmit_uds_can(currentMillis);
   }
-
-  if (user_request_bms_reset && (currentMillis - previousMillis250 >= INTERVAL_250_MS)) {
-    previousMillis250 = currentMillis;
-    bms_reset_step_ticks++;
-
-    if (bms_reset_sm == 0) {
-      if (bms_reset_ticks == 0) {
-        reset_log = "BMSRST: ";
-      }
-      if (bms_reset_ticks >= 4) {
-        transmit_can_frame(&UDS_DIAG_EXT);
-        bms_reset_sm = 1;
-        bms_reset_step_ticks = 0;
-      }
-    } else if (bms_reset_sm == 2) {
-      transmit_can_frame(&UDS_CLEAR_DTC);
-      bms_reset_sm = 3;
-      bms_reset_step_ticks = 0;
-    } else if (bms_reset_sm == 4) {
-      transmit_can_frame(&UDS_ECU_RESET_SOFT);
-      bms_reset_sm = 5;
-      bms_reset_step_ticks = 0;
-    } else if (bms_reset_sm == 5 && bms_reset_step_ticks >= 2) {
-      reset_log += "1103:SENT ";
-      user_request_bms_reset = false;
-      bms_reset_sm = 0;
-      bms_reset_ticks = 0;
-      bms_reset_step_ticks = 0;
-      cmd_state = CMD_IDLE;
-      state_entered_ms = 0;
-      closed_confirmed_ms = 0;
-    }
-
-    if (user_request_bms_reset && (++bms_reset_ticks > 48 || bms_reset_step_ticks > 16)) {
-      reset_log += "TIMEOUT";
-      user_request_bms_reset = false;
-      bms_reset_sm = 0;
-      bms_reset_ticks = 0;
-      bms_reset_step_ticks = 0;
-      cmd_state = CMD_IDLE;
-      state_entered_ms = 0;
-    }
-  }
-
-#if FIAT500E_SIMULATE_VEHICLE
-  if (next_tx_10ms == 0) {
-    next_tx_10ms = currentMillis;
-  }
-
-  if (timer_due(currentMillis, next_tx_10ms, 10)) {
-    if (dbg_last_1d8_ms != 0) {
-      unsigned long gap = currentMillis - dbg_last_1d8_ms;
-      if (gap > dbg_1d8_max_gap_ms && gap < 60000) {
-        dbg_1d8_max_gap_ms = static_cast<uint16_t>(gap);
-      }
-      if (gap >= 25) {
-        dbg_1d8_late_cnt++;
-      }
-    }
-    dbg_last_1d8_ms = currentMillis;
-
-    bool req_close = (cmd_state == CMD_PRECHARGE_REQ || cmd_state == CMD_CLOSED_HOLD);
-    uint8_t cmd_2bit = req_close ? 3 : 1;
-    uint8_t veh_st = req_close ? 2 : 1;
-
-    // 10 ms: 0x1D8 (E2E) + 0x1D7
-    counter_1d8 = (counter_1d8 + 1) & 0x0F;
-    if (req_close) {
-      tx_close_req_count++;
-    }
-    pack_and_sign_1d8(cmd_2bit, veh_st, counter_1d8);
-    transmit_can_frame(&TX_1D8);
-
-    TX_1D7.data.u8[0] = req_close ? 0xC0 : 0x40;
-    transmit_can_frame(&TX_1D7);
-
-    // 20 ms alternating halves
-    if ((tx_slot & 1) == 0) {
-      counter_3d2 = (counter_3d2 + 1) & 0x0F;
-      apply_e2e_3d2(counter_3d2, hv_bus_active);
-      transmit_can_frame(&TX_3D2);
-
-      TX_15A.data.u8[0] = 0x02;
-      TX_15A.data.u8[1] = req_close ? 0x33 : 0x11;
-      transmit_can_frame(&TX_15A);
-
-      transmit_can_frame(&TX_3EE);
-      transmit_can_frame(&TX_3D1);
-    } else {
-      counter_340 = (counter_340 + 1) & 0x0F;
-      apply_e2e_340(counter_340, hv_bus_active);
-      transmit_can_frame(&TX_340);
-
-      counter_3fd = (counter_3fd + 1) & 0x0F;
-      apply_e2e_3fd(counter_3fd);
-      transmit_can_frame(&TX_3FD);
-
-      transmit_can_frame(&TX_108);
-#if FIAT500E_SEND_EXTRA_IDS
-      transmit_can_frame(&TX_301);
-#endif
-    }
-
-    // 100 ms slow frames
-    switch (tx_slot % 10) {
-      case 0:
-        transmit_can_frame(&TX_212);
-        break;
-      case 1:
-        transmit_can_frame(&TX_38C);
-        break;
-      case 2:
-        transmit_can_frame(&TX_39E);
-        break;
-      case 3:
-        transmit_can_frame(&TX_3E0);
-        break;
-      case 4:
-        transmit_can_frame(&TX_5A8);
-        break;
-      case 5:
-#if FIAT500E_SEND_0B4
-        transmit_can_frame(&TX_0B4);
-#endif
-        break;
-      case 6:
-#if FIAT500E_SEND_EXTRA_IDS
-        transmit_can_frame(&TX_5EE);
-#endif
-        break;
-      case 7:
-#if FIAT500E_SEND_EXTRA_IDS
-        if ((tx_slot / 10) == 0) {
-          transmit_can_frame(&TX_655);
-        }
-#endif
-        break;
-      default:
-        break;
-    }
-
-    tx_slot = (tx_slot + 1) % 50;
-  }
-#endif
 }
 
 void Fiat500eBattery::update_values() {
-  if (soc_fine_raw > 0 && soc_fine_raw <= SOC_FINE_FULL_SCALE) {
+  if (bc_soc_read) {
+    uint32_t soc = (static_cast<uint32_t>(bc_soc_raw) * 10000UL) / 4080UL;
+    datalayer_battery->status.real_soc = (soc > 10000UL) ? 10000 : static_cast<uint16_t>(soc);
+  } else if (bc_soc_coarse_raw > 0) {
     datalayer_battery->status.real_soc =
-        static_cast<uint16_t>((static_cast<uint32_t>(soc_fine_raw) * 10000UL) / SOC_FINE_FULL_SCALE);
-  } else if (soc_coarse_raw > 0) {
-    datalayer_battery->status.real_soc =
-        static_cast<uint16_t>((static_cast<uint32_t>(soc_coarse_raw) * 10000UL) / 255UL);
+        static_cast<uint16_t>((static_cast<uint32_t>(bc_soc_coarse_raw) * 10000UL) / 255UL);
   }
 
-  if (!uds_soh_seen && soh_306_b2_raw > 0 && soh_306_b2_raw <= 250) {
-    soh_pptt = static_cast<uint16_t>(5000 + static_cast<uint16_t>(soh_306_b2_raw) * 20);
-  }
-  datalayer_battery->status.soh_pptt = soh_pptt;
-  datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(
-      (static_cast<double>(datalayer_battery->status.real_soc) / 10000.0) *
-      static_cast<double>(datalayer_battery->info.total_capacity_Wh));
-
-  for (int i = NUMBER_OF_CELLS; i < MAX_AMOUNT_CELLS; i++) {
-    datalayer_battery->status.cell_voltages_mV[i] = 0;
-  }
-
-  uint32_t sum_cells_mV = 0;
-  uint8_t valid_cells = 0;
-  uint16_t vmin = 0xFFFF;
-  uint16_t vmax = 0;
-  for (int i = 0; i < NUMBER_OF_CELLS; i++) {
-    uint16_t mv = cellvoltages_mV[i];
-    if (mv >= 2500 && mv <= 4500) {
-      datalayer_battery->status.cell_voltages_mV[i] = mv;
-      sum_cells_mV += mv;
-      valid_cells++;
-      if (mv < vmin)
-        vmin = mv;
-      if (mv > vmax)
-        vmax = mv;
-    } else {
-      datalayer_battery->status.cell_voltages_mV[i] = 0;
-    }
-  }
-  if (valid_cells > 0 && vmin != 0xFFFF) {
-    datalayer_battery->status.cell_min_voltage_mV = vmin;
-    datalayer_battery->status.cell_max_voltage_mV = vmax;
-  } else if (bcast_cell_v_220_mV[0] >= 2500 && bcast_cell_v_220_mV[0] <= 4500 &&
-             bcast_cell_v_220_mV[1] >= 2500 && bcast_cell_v_220_mV[1] <= 4500) {
-    datalayer_battery->status.cell_min_voltage_mV =
-        (bcast_cell_v_220_mV[0] <= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
-    datalayer_battery->status.cell_max_voltage_mV =
-        (bcast_cell_v_220_mV[0] >= bcast_cell_v_220_mV[1]) ? bcast_cell_v_220_mV[0] : bcast_cell_v_220_mV[1];
+  if (bc_cell_min_mV > 0 && bc_cell_min_mV < LOW_CELL_GUARD_MV) {
+    if (low_cell_count < LOW_CELL_GUARD_UPDATES) low_cell_count++;
+    if (low_cell_count >= LOW_CELL_GUARD_UPDATES) low_cell_guard = true;
   } else {
-    datalayer_battery->status.cell_min_voltage_mV = 3700;
-    datalayer_battery->status.cell_max_voltage_mV = 3700;
+    low_cell_count = 0;
+    if (bc_cell_min_mV >= LOW_CELL_RELEASE_MV) low_cell_guard = false;
+  }
+  if (low_cell_guard) {
+    datalayer_battery->status.real_soc = 0;
   }
 
-  if (hv_150_seen && hv_voltage_150_raw > 0 && hv_voltage_150_raw <= 3310) {
-    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(hv_voltage_150_raw + HV_VOLT_150_OFFSET_DV);
-  } else if (valid_cells > 0 && sum_cells_mV > 0) {
-    uint32_t est_pack_mV = (sum_cells_mV / valid_cells) * static_cast<uint32_t>(NUMBER_OF_CELLS);
-    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
-  } else if (datalayer_battery->status.voltage_dV == 0) {
-    datalayer_battery->status.voltage_dV = 3700;
-  }
-
-  if (hv_150_seen && contactors_closed && hv_current_150_raw >= 1 && hv_current_150_raw <= 10241) {
-    int32_t curr_dA = static_cast<int32_t>(hv_current_150_raw) - HV_CURR_150_OFFSET_DA;
-    datalayer_battery->status.current_dA = static_cast<int16_t>(curr_dA);
+  if (soh_a330_read) {
+    uint32_t soh = static_cast<uint32_t>(soh_permille) * 10UL;
+    datalayer_battery->status.soh_pptt = (soh > 10000UL) ? 10000 : static_cast<uint16_t>(soh);
+  } else if (soh_a029_read) {
+    datalayer_battery->status.soh_pptt = soh_a029_pptt;
   } else {
-    datalayer_battery->status.current_dA = 0;
+    datalayer_battery->status.soh_pptt = 10000;
   }
+
+  if (bc_pack_voltage_dV > 0) {
+    datalayer_battery->status.voltage_dV = bc_pack_voltage_dV;
+  }
+
+  // Report zero while physically open; full 0.1 A auto-tared precision once closed (no deadband)
+  bool contactors_closed = (bc_contactor_state_read && bc_contactor_state == 2);
+  datalayer_battery->status.current_dA = (bc_current_read && contactors_closed) ? bc_current_dA : 0;
   datalayer_battery->status.active_power_W =
       (static_cast<int32_t>(datalayer_battery->status.voltage_dV) *
        static_cast<int32_t>(datalayer_battery->status.current_dA)) /
       100;
 
-  if (!contactors_closed) {
-    datalayer_battery->status.max_discharge_power_W = 0;
+  datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(
+      (static_cast<double>(datalayer_battery->status.real_soc) / 10000.0) *
+      static_cast<double>(datalayer_battery->info.total_capacity_Wh));
+
+  if (bc_limits_read && contactors_closed && number_of_cells > 0 && bc_pack_voltage_dV > 0) {
+    uint8_t chg = min3_u8(bc_charge_limit_raw[0], bc_charge_limit_raw[1], bc_charge_limit_raw[2]);
+    uint8_t dis = min3_u8(bc_discharge_limit_raw[0], bc_discharge_limit_raw[1], bc_discharge_limit_raw[2]);
+    datalayer_battery->status.max_charge_power_W =
+        (chg <= 250) ? (static_cast<uint32_t>(chg) * static_cast<uint32_t>(bc_pack_voltage_dV)) / 6UL : 0;
+    datalayer_battery->status.max_discharge_power_W =
+        (dis <= 250) ? (static_cast<uint32_t>(dis) * static_cast<uint32_t>(bc_pack_voltage_dV)) / 6UL : 0;
+  } else {
     datalayer_battery->status.max_charge_power_W = 0;
-  } else {
-    uint32_t p_dis_W =
-        (limits_305_seen && limit_305_raw[0] <= 250) ? static_cast<uint32_t>(limit_305_raw[0]) * 500UL : 0;
-    uint32_t p_chg_W =
-        (limits_305_seen && limit_305_raw[1] <= 250) ? static_cast<uint32_t>(limit_305_raw[1]) * 500UL : 0;
-    if (p_dis_W == 0 && curr_lim_2c6_dA[0] > 0 && curr_lim_2c6_dA[0] < 4095) {
-      p_dis_W = (static_cast<uint32_t>(curr_lim_2c6_dA[0]) *
-                 static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
-                100UL;
-    }
-    if (p_chg_W == 0 && curr_lim_2c6_dA[1] > 0 && curr_lim_2c6_dA[1] < 4095) {
-      p_chg_W = (static_cast<uint32_t>(curr_lim_2c6_dA[1]) *
-                 static_cast<uint32_t>(datalayer_battery->status.voltage_dV)) /
-                100UL;
-    }
-    datalayer_battery->status.max_discharge_power_W = p_dis_W;
-    datalayer_battery->status.max_charge_power_W = p_chg_W;
+    datalayer_battery->status.max_discharge_power_W = 0;
   }
-
-  int8_t tmin = 127;
-  int8_t tmax = -40;
-  bool found_temp = false;
-  for (uint8_t i = 0; i < 5; i++) {
-    if (temps_307_valid[i]) {
-      found_temp = true;
-      if (temps_307_c[i] < tmin)
-        tmin = temps_307_c[i];
-      if (temps_307_c[i] > tmax)
-        tmax = temps_307_c[i];
-    }
-  }
-  if (found_temp) {
-    datalayer_battery->status.temperature_min_dC = static_cast<int16_t>(tmin) * 10;
-    datalayer_battery->status.temperature_max_dC = static_cast<int16_t>(tmax) * 10;
-  } else {
-    datalayer_battery->status.temperature_min_dC = 200;
-    datalayer_battery->status.temperature_max_dC = 200;
-  }
-
-  datalayer.system.status.battery_allows_contactor_closing =
-      contactors_closed && !has_hvil_dtc && !has_crash_or_weld_dtc && !has_iso_dtc;
-
-  if (has_hvil_dtc) {
-    set_event(EVENT_HVIL_FAILURE, 1);
-  } else {
-    clear_event(EVENT_HVIL_FAILURE);
-  }
-}
-
-static String hex8_str(const uint8_t* d) {
-  char buf[28];
-  snprintf(buf, sizeof(buf), "%02X %02X %02X %02X %02X %02X %02X %02X",
-           d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
-  return String(buf);
-}
-
-String Fiat500eBattery::get_uds_info_html() {
-  String content;
-  content.reserve(3800);
-
-  content += "<h3>Fiat 500e (2020+) BPCM Status [v2.3]</h3>";
-
-  content += "<h4>Emulator Contactor Cmd State: ";
-  switch (cmd_state) {
-    case CMD_IDLE:
-      content += "IDLE (Open)";
-      break;
-    case CMD_WAKE_EDGE:
-      content += "WAKE EDGE";
-      break;
-    case CMD_PRECHARGE_REQ:
-      content += "PRECHARGE REQ (0x1D8)";
-      break;
-    case CMD_CLOSED_HOLD:
-      content += "CLOSED HOLD (0x1D8)";
-      break;
-  }
-  content += " | Close TX: " + String(tx_close_req_count) + " | 1D8 MaxGap: " + String(dbg_1d8_max_gap_ms) +
-             "ms (late:" + String(dbg_1d8_late_cnt) + ")</h4>";
-
-  content += "<h4>BPCM Physical Contactor State (0x150): ";
-  if (hv_state_150 == BPCM_CONT_OPEN_IDLE) {
-    content += "OPEN / IDLE (0x08)";
-  } else {
-    content += "0x" + String(hv_state_150, HEX);
-  }
-  content += " | Closed: " + String(contactors_closed ? "YES" : "NO") + "</h4>";
-
-  // DID 0xA004 Mode Display
-  if (uds_a004_seen) {
-    char a004_hex[32] = {0};
-    for (uint8_t i = 0; i < uds_a004_len && i < 8; i++) {
-      char b[4];
-      snprintf(b, sizeof(b), "%02X ", uds_a004_bytes[i]);
-      strcat(a004_hex, b);
-    }
-    if (uds_a004_raw == 0x00) {
-      content += "<h4><b>HV Mode (DID 0xA004): 0x00 - LOCKED / DISABLED (Transport/Service Mode Active!) [" +
-                 String(a004_hex) + "]</b></h4>";
-    } else if (uds_a004_raw == 0x01) {
-      content += "<h4>HV Mode (DID 0xA004): 0x01 - UNLOCKED / ACTIVE [" + String(a004_hex) + "]</h4>";
-    } else {
-      content += "<h4>HV Mode (DID 0xA004): 0x" + String(uds_a004_raw, HEX) + " [" + String(a004_hex) + "]</h4>";
-    }
-  } else {
-    content += "<h4>HV Mode (DID 0xA004): Polling...</h4>";
-  }
-
-  if (has_hvil_dtc) {
-    content += "<h4><b>FAULT: HVIL Interlock Open (P0A0A / P0A0C)! Close HVIL loop to enable contactors.</b></h4>";
-  }
-  if (has_crash_or_weld_dtc) {
-    content += "<h4><b>WARNING: Crash or Contactor Weld DTC active!</b></h4>";
-  }
-  if (has_iso_dtc) {
-    content += "<h4><b>WARNING: HV Isolation Fault DTC active!</b></h4>";
-  }
-
-  float v150 = (hv_voltage_150_raw <= 3310) ? (hv_voltage_150_raw + 1800) / 10.0f : -1.0f;
-  float i150 = (hv_current_150_raw >= 1 && hv_current_150_raw <= 10241)
-                   ? (static_cast<int32_t>(hv_current_150_raw) - HV_CURR_150_OFFSET_DA) / 10.0f
-                   : 0.0f;
-  content += "<h4>0x150 HV Stack: " + String(v150, 1) + " V | " + String(i150, 1) + " A (Mode=" + String(hv_mode_150) +
-             ", State=0x" + String(hv_state_150, HEX) + ") [" + hex8_str(raw_150) + "]</h4>";
-  content += "<h4>0x1D0 Safety: [" + hex8_str(dbg_raw_1d0) + "] | 0x151: [" + hex8_str(dbg_raw_151) + "] | 0x0E0: [" +
-             hex8_str(dbg_raw_0e0) + "]</h4>";
-  content += "<h4>0x307 Temps (C): " + String(temps_307_c[0]) + ", " + String(temps_307_c[1]) + ", " +
-             String(temps_307_c[2]) + ", " + String(temps_307_c[3]) + ", " + String(temps_307_c[4]) + "</h4>";
-  content += "<h4>0x220 Live Cell mV: " + String(bcast_cell_v_220_mV[0]) + " / " + String(bcast_cell_v_220_mV[1]) +
-             " / " + String(bcast_cell_v_220_mV[2]) + " mV</h4>";
-  content += "<h4>0x2C6 Current Limits: " + String(curr_lim_2c6_dA[0] / 10.0f, 1) + " A / " +
-             String(curr_lim_2c6_dA[1] / 10.0f, 1) + " A</h4>";
-  content += "<h4>0x305 Power Limits (kW): " + String(limit_305_raw[0] * 0.5f, 1) + ", " +
-             String(limit_305_raw[1] * 0.5f, 1) + ", " + String(limit_305_raw[2] * 0.5f, 1) + ", " +
-             String(limit_305_raw[3] * 0.5f, 1) + ", " + String(limit_305_raw[4] * 0.5f, 1) + ", " +
-             String(limit_305_raw[5] * 0.5f, 1) + "</h4>";
-  content += "<h4>0x306 SOC: Fine=" + String(soc_fine_raw) + "/4095 | Coarse=" + String(soc_coarse_raw) +
-             "/255 | Display=" + String(soc_display_raw) + "/255 | B2=" + String(soh_306_b2_raw) + "</h4>";
-  content += "<h4>0x356 Cutoff Limits: PackV=" + String(bcast_pack_v_356_V[0]) + "V/" + String(bcast_pack_v_356_V[1]) +
-             "V | Cell=" + String(bcast_cell_v_356_mV[0]) + "mV/" + String(bcast_cell_v_356_mV[1]) + "mV</h4>";
-  content += "<h4>SOH (UDS 0xA029 / 0x306): " + String(soh_pptt / 100.0f, 2) + "%";
-  if (uds_cap_nom_dAh > 0) {
-    content += " | Capacity: " + String(uds_cap_rem_dAh / 10.0f, 1) + " / " + String(uds_cap_nom_dAh / 10.0f, 1) + " Ah";
-  }
-  content += "</h4>";
-  content += "<h4>Last DTC Clear Reply: " + dtc_clear_log + "</h4>";
-  content += "<h4>Last Reset Log: " + reset_log + "</h4>";
-  content += "<h4>Use BMS Reset to run Extended Session (10 03) + Clear DTC (14 FF) + Soft Reset (11 03).</h4>";
-
-  return content;
-}
+  if (low_cell_guard) {
+    datalayer_bat

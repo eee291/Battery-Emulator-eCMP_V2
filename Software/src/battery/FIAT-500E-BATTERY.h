@@ -1,29 +1,11 @@
 #ifndef FIAT_500E_BATTERY_H
 #define FIAT_500E_BATTERY_H
 
-// ============================================================================
-// Fiat 500e (2020+, Type 332) HV Battery (BPCM/BDU P/N 52196850 / 52190302)
-// ============================================================================
-
+// Fiat 500e (2020+, Type 332 / 500BEV) HV Battery (BPCM TC275, 96s2p / 108s1p)
 #include "UdsCanBattery.h"
 
-// 0 = 96S2P (42 kWh, ~408V max), 1 = 108S1P (~459V max), 2 = 96S1P (23.8 kWh)
-#define FIAT500E_PACK_VARIANT 0
-
-// Enable bench vehicle keep-alive / contactor-enable TX scheduler
-#define FIAT500E_SIMULATE_VEHICLE 1
-
-// 0 = 1-PID safe mode (0xA029 SOH + Ah), 1 = also poll per-cell DIDs (0xA100..0xA108)
-#define FIAT500E_POLL_CELL_DIDS 0
-
-// 1 = send 0x0B4 with crash bit (B1[7]) = 0
-#define FIAT500E_SEND_0B4 1
-
-// 1 = send CanIf RX IDs (0x301 Handle 0x4C, 0x5EE Handle 0x4B, 0x655 NM)
-#define FIAT500E_SEND_EXTRA_IDS 1
-
-#define FIAT500E_PIN5_PWM_GPIO -1
-#define FIAT500E_PIN5_PWM_INVERT 0
+// 0 = (raw - zero_offset), 1 = (zero_offset - raw). BE convention: + = charge, - = discharge
+#define FIAT500E_INVERT_CURRENT 0
 
 class Fiat500eBattery : public UdsCanBattery {
  public:
@@ -42,8 +24,11 @@ class Fiat500eBattery : public UdsCanBattery {
   virtual void transmit_can(unsigned long currentMillis);
   static constexpr const char* Name = "Fiat 500e (2020+) battery";
 
+  // Runs manufacturer clear sequence with contactors open:
+  //   10 03 -> 31 01 03 11 01 -> 31 01 03 12 01 -> 14 FF FF FF -> 10 01
   bool supports_reset_BMS() { return true; }
-  void reset_BMS() { user_request_bms_reset = true; }
+  void reset_BMS() { user_request_clear_dtcs = true; }
+  void request_enable_contactors() { user_request_enable_a004 = true; }
 
   String get_uds_info_html() override;
   const char* get_dtc_json_filename() override { return "fiat_500e_dtc.json"; }
@@ -53,122 +38,66 @@ class Fiat500eBattery : public UdsCanBattery {
 
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
+  static constexpr const char* BUILD_TAG = "2.0";
 
-  static constexpr const char* BUILD_TAG = "v2.1";
-
-#if FIAT500E_PACK_VARIANT == 1
-  static const int NUMBER_OF_CELLS = 108;
-  static const int MAX_PACK_VOLTAGE_DV = 4590;
-  static const uint32_t NOMINAL_CAPACITY_WH = 42000;
-#elif FIAT500E_PACK_VARIANT == 2
-  static const int NUMBER_OF_CELLS = 96;
-  static const int MAX_PACK_VOLTAGE_DV = 4080;
-  static const uint32_t NOMINAL_CAPACITY_WH = 23800;
-#else
-  static const int NUMBER_OF_CELLS = 96;
-  static const int MAX_PACK_VOLTAGE_DV = 4080;
-  static const uint32_t NOMINAL_CAPACITY_WH = 42000;
-#endif
-
-  static const int MAX_CELLS_SUPPORTED = 108;
-  static const int MIN_PACK_VOLTAGE_DV = 3000;
   static const int MAX_CELL_VOLTAGE_MV = 4250;
-  static const int MIN_CELL_VOLTAGE_MV = 3000;
-  static const int MAX_CELL_DEVIATION_MV = 120;
+  static const int MIN_CELL_VOLTAGE_MV = 2800;
+  static const int MAX_PACK_VOLTAGE_WIDE_DV = 4590;  // 108 x 4.25 V
+  static const int MIN_PACK_VOLTAGE_WIDE_DV = 2688;  // 96 x 2.80 V
+  static const int MAX_CELL_DEVIATION_MV = 150;
+  static const uint16_t LOW_CELL_GUARD_MV = 3200;
+  static const uint16_t LOW_CELL_RELEASE_MV = 3300;
+  static const uint8_t LOW_CELL_GUARD_UPDATES = 10;
 
-  // --- Bus 1 BPCM TX IDs ---
-  static const uint16_t ID_BPCM_0E0 = 0x0E0;
-  static const uint16_t ID_BPCM_107 = 0x107;
-  static const uint16_t ID_BPCM_HV_150 = 0x150;
-  static const uint16_t ID_BPCM_151 = 0x151;
-  static const uint16_t ID_BPCM_SAFETY_1D0 = 0x1D0;
-  static const uint16_t ID_BPCM_CELLV_220 = 0x220;
-  static const uint16_t ID_BPCM_2C3 = 0x2C3;
-  static const uint16_t ID_BPCM_2C4 = 0x2C4;
-  static const uint16_t ID_BPCM_CURRLIM_2C6 = 0x2C6;
-  static const uint16_t ID_BPCM_LIMITS_305 = 0x305;
-  static const uint16_t ID_BPCM_SOC_306 = 0x306;
-  static const uint16_t ID_BPCM_TEMPS_307 = 0x307;
-  static const uint16_t ID_BPCM_312 = 0x312;
-  static const uint16_t ID_BPCM_352 = 0x352;
-  static const uint16_t ID_BPCM_353 = 0x353;
-  static const uint16_t ID_BPCM_354 = 0x354;
-  static const uint16_t ID_BPCM_PACKV_356 = 0x356;
-  static const uint16_t ID_BPCM_3E8 = 0x3E8;
-  static const uint16_t ID_BPCM_3EA = 0x3EA;
-  static const uint16_t ID_BPCM_3EB = 0x3EB;
-  static const uint16_t ID_BPCM_3EC = 0x3EC;
-  static const uint16_t ID_BPCM_3ED = 0x3ED;
-  static const uint16_t ID_BPCM_NM_63F = 0x63F;
+  // Startup open-contactor current auto-tare (30 frames @ 10 ms = 0.3 s, locked for full uptime)
+  static const int32_t CURRENT_NOMINAL_ZERO = 5120;
+  static const int32_t CURRENT_TARE_MAX_DRIFT = 20;  // +/-2.0 A sanity clamp
+  static const uint16_t CURRENT_TARE_SAMPLES = 30;
 
+  // UDS IDs & DIDs
   static const uint16_t UDS_REQ_ID = 0x7E7;
   static const uint16_t UDS_RSP_ID = 0x7EF;
+  static const uint16_t DID_CONTACTOR_ENABLE = 0xA004;
+  static const uint16_t DID_ISOLATION = 0xA016;
+  static const uint16_t DID_NOMINAL_CAPACITY = 0xA029;
+  static const uint16_t DID_BALANCING = 0xA070;
+  static const uint16_t DID_SOH = 0xA330;
+  static const uint16_t DID_CELLS_FIRST = 0xA100;
+  static const uint16_t DID_CELLS_LAST = 0xA108;
+  static const uint16_t ISOLATION_NOT_MEASURED = 4194;
 
-  static const uint16_t SOC_FINE_FULL_SCALE = 4095;
-  static const int32_t HV_CURR_150_OFFSET_DA = 5120;
-  static const uint16_t HV_VOLT_150_OFFSET_DV = 1800;
-  static const uint8_t BPCM_CONT_OPEN_IDLE = 0x08;
-
-  enum ContactorCmdState : uint8_t {
-    CMD_IDLE = 0,
-    CMD_WAKE_EDGE = 1,
-    CMD_PRECHARGE_REQ = 2,
-    CMD_CLOSED_HOLD = 3,
+  enum UdsSeqState : uint8_t {
+    SEQ_IDLE = 0,
+    SEQ_A004_WAIT_OPEN,
+    SEQ_A004_SEND_1003,
+    SEQ_A004_WAIT_1003,
+    SEQ_A004_SEND_2E,
+    SEQ_A004_WAIT_2E,
+    SEQ_A004_SEND_1001,
+    SEQ_A004_WAIT_1001,
+    SEQ_CLR_WAIT_OPEN,
+    SEQ_CLR_SEND_1003,
+    SEQ_CLR_WAIT_1003,
+    SEQ_CLR_SEND_0311,
+    SEQ_CLR_WAIT_0311,
+    SEQ_CLR_SEND_0312,
+    SEQ_CLR_WAIT_0312,
+    SEQ_CLR_SEND_14FF,
+    SEQ_CLR_WAIT_14FF,
+    SEQ_CLR_SEND_1001,
+    SEQ_CLR_WAIT_1001,
   };
 
-  ContactorCmdState cmd_state = CMD_IDLE;
-  unsigned long state_entered_ms = 0;
-  unsigned long closed_confirmed_ms = 0;
-
-  // Single 10 ms slot-based scheduler (prevents MCP2515 3-mailbox burst drops)
-  unsigned long next_tx_10ms = 0;
-  unsigned long previousMillis250 = 0;
-  uint8_t tx_slot = 0;
-
-  uint8_t counter_1d8 = 0;
-  uint8_t counter_340 = 0;
-  uint8_t counter_3d2 = 0;
-  uint8_t counter_3fd = 0;
-  uint32_t tx_close_req_count = 0;
-
-  // --- Bus 1 Vehicle RX frames (valid +20 C ambient/thermal temps -> fixes U148600!) ---
-  CAN_frame TX_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_15A = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x15A, .data = {0x02, 0x11, 0x01, 0x00}};
-  CAN_frame TX_1D7 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D7, .data = {0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x09, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  // 0x212: B0 = 0x64 (100 -> +10 C at 0.5C/LSB-40 or +60 C at 1C/LSB-40; avoids -40 C fault!)
-  CAN_frame TX_212 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x212, .data = {0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  // 0x301: B2..B5 = 0x3C (60 -> +20 C at 1C/LSB-40 / -10 C at 0.5C/LSB-40; avoids -40 C fault!)
-  CAN_frame TX_301 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x301, .data = {0x00, 0x00, 0x3C, 0x3C, 0x3C, 0x3C, 0x00, 0x00}};
-  CAN_frame TX_340 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x340, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}};
-  CAN_frame TX_38C = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x38C, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00}};
-  // 0x39E: DLC=8 satisfies Com_RxPduInfo len >= 4
-  CAN_frame TX_39E = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x39E, .data = {0x3C, 0x3C, 0x3C, 0x63, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_3D1 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D1, .data = {0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00}};
-  CAN_frame TX_3D2 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D2, .data = {0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00}};
-  CAN_frame TX_3E0 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3E0, .data = {0}};
-  CAN_frame TX_3EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3EE, .data = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_3FD = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3FD, .data = {0}};
-  // 0x5A8: B0..B2 = 0x3C (+20 C if raw-40; previously 0x01 = -39 C!)
-  CAN_frame TX_5A8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x5A8, .data = {0x3C, 0x3C, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x01}};
-  CAN_frame TX_5EE = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x5EE, .data = {0}};
-  CAN_frame TX_655 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x655, .data = {0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
-
-  static constexpr CAN_frame UDS_DIAG_EXT = {
-      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x02, 0x10, 0x03, 0, 0, 0, 0, 0}};
-  static constexpr CAN_frame UDS_CLEAR_DTC = {
-      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x04, 0x14, 0xFF, 0xFF, 0xFF, 0, 0, 0}};
-  static constexpr CAN_frame UDS_ECU_RESET_SOFT = {
-      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x02, 0x11, 0x03, 0, 0, 0, 0, 0}};
-
-  bool user_request_bms_reset = false;
-  uint8_t bms_reset_sm = 0;
-  uint8_t bms_reset_ticks = 0;
-  uint8_t bms_reset_step_ticks = 0;
+  UdsSeqState uds_seq_state = SEQ_IDLE;
+  unsigned long uds_seq_timer_ms = 0;
+  bool user_request_clear_dtcs = false;
+  bool user_request_enable_a004 = false;
+  bool enable_write_attempted = false;
   String reset_log = "Not run yet";
+  String a004_log = "Not needed";
   String dtc_clear_log = "No clear attempt yet";
 
+  // UDS 0x59 0x02 DTC snooper
   uint8_t snoop_buf[128] = {0};
   uint16_t snoop_len = 0;
   uint16_t snoop_idx = 0;
@@ -176,40 +105,83 @@ class Fiat500eBattery : public UdsCanBattery {
   bool has_crash_or_weld_dtc = false;
   bool has_iso_dtc = false;
 
-  uint16_t cellvoltages_mV[MAX_CELLS_SUPPORTED] = {0};
-  uint16_t soc_fine_raw = 0;
-  uint8_t soc_coarse_raw = 0;
-  uint8_t soc_display_raw = 0;
-  uint8_t soh_306_b2_raw = 0;
-  uint16_t soh_pptt = 10000;
-  uint16_t uds_cap_nom_dAh = 0;
-  uint16_t uds_cap_rem_dAh = 0;
-  bool uds_soh_seen = false;
+  // UDS telemetry
+  uint8_t contactor_enable = 0x01;
+  bool contactor_enable_read = false;
+  uint16_t nominal_capacity_dAh = 0;
+  uint16_t remaining_capacity_dAh = 0;
+  uint8_t number_of_cells = 0;
+  uint16_t soh_permille = 0;
+  bool soh_a330_read = false;
+  uint16_t soh_a029_pptt = 10000;
+  bool soh_a029_read = false;
+  uint8_t balancing_cells = 0;
+  bool balancing_cells_read = false;
+  uint16_t iso_kohm[2][3] = {{0}};
+  bool iso_valid[2] = {false, false};
+  uint16_t iso_min_kohm[2] = {0xFFFF, 0xFFFF};
+  uint16_t uds_cell_min_mV = 0;
+  uint16_t uds_cell_max_mV = 0;
+  uint8_t uds_cells_valid = 0;
 
+  // Broadcast telemetry
   uint8_t raw_150[8] = {0};
-  uint16_t hv_voltage_150_raw = 0;
-  uint16_t hv_current_150_raw = 0;
-  uint8_t hv_state_150 = 0;
-  uint8_t hv_mode_150 = 0;
-  bool hv_150_seen = false;
-  bool contactors_closed = false;
+  int32_t current_zero_offset = CURRENT_NOMINAL_ZERO;
+  int32_t current_zero_accum = 0;
+  uint16_t current_zero_samples = 0;
+  bool current_zero_calibrated = false;
+  int16_t bc_current_dA = 0;
+  bool bc_current_read = false;
+  uint16_t bc_pack_voltage_dV = 0;
+  uint8_t bc_contactor_state = 0;  // 0 = open, 1 = precharging, 2 = closed
+  bool bc_contactor_state_read = false;
+  uint16_t bc_cell_avg_mV = 0;
+  uint16_t bc_cell_max_mV = 0;
+  uint16_t bc_cell_min_mV = 0;
+  uint8_t bc_charge_limit_raw[3] = {0};
+  uint8_t bc_discharge_limit_raw[3] = {0};
+  bool bc_limits_read = false;
+  uint16_t bc_soc_raw = 0;
+  bool bc_soc_read = false;
+  uint8_t bc_soc_coarse_raw = 0;
+  int16_t bc_temp_min_C = 20;
+  int16_t bc_temp_max_C = 20;
+  int16_t bc_temp_avg_C = 20;
+  bool bc_temps_valid = false;
+  uint8_t bc_balancing_status = 0;
+  bool bc_balancing_status_read = false;
+  uint16_t bc_cap_est_dAh = 0;
 
-  uint16_t bcast_cell_v_220_mV[3] = {0};
-  uint16_t bcast_cell_v_356_mV[2] = {0};
-  uint16_t bcast_pack_v_356_V[2] = {0};
-  uint16_t curr_lim_2c6_dA[2] = {0};
+  uint8_t low_cell_count = 0;
+  bool low_cell_guard = false;
 
-  uint8_t limit_305_raw[6] = {0};
-  bool limits_305_seen = false;
+  unsigned long next_tx_20ms = 0;
+  uint8_t e2e_counter = 0;
+  bool cmd_closing = false;
 
-  int8_t temps_307_c[5] = {20, 20, 20, 20, 20};
-  bool temps_307_valid[5] = {false, false, false, false, false};
+  // Required EVCU -> BPCM frames (sent every 20 ms with 4-bit counter + SAE J1850 CRC-8)
+  CAN_frame F5_0B4 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0B4, .data = {0x00, 0x00, 0x60, 0, 0, 0, 0}};
+  CAN_frame F5_108 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x108, .data = {0, 0, 0, 0, 0, 0, 0, 0}};
+  CAN_frame F5_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0, 0, 0, 0, 0x00, 0, 0, 0}};
+
+  static constexpr CAN_frame UDS_EXT_SESSION = {
+      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x02, 0x10, 0x03, 0, 0, 0, 0, 0}};
+  static constexpr CAN_frame UDS_DEF_SESSION = {
+      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x02, 0x10, 0x01, 0, 0, 0, 0, 0}};
+  static constexpr CAN_frame UDS_WRITE_A004_FF = {
+      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x04, 0x2E, 0xA0, 0x04, 0xFF, 0, 0, 0}};
+  static constexpr CAN_frame UDS_ROUTINE_0311 = {
+      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x05, 0x31, 0x01, 0x03, 0x11, 0x01, 0, 0}};
+  static constexpr CAN_frame UDS_ROUTINE_0312 = {
+      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x05, 0x31, 0x01, 0x03, 0x12, 0x01, 0, 0}};
+  static constexpr CAN_frame UDS_CLEAR_ALL_DTCS = {
+      .FD = false, .ext_ID = false, .DLC = 8, .ID = UDS_REQ_ID, .data = {0x04, 0x14, 0xFF, 0xFF, 0xFF, 0, 0, 0}};
 
   static uint8_t crc8_sae_j1850(const uint8_t* data, uint8_t len);
-  void pack_and_sign_1d8(uint8_t cmd_2bit, uint8_t state_b2_hi3, uint8_t counter);
-  void apply_e2e_340(uint8_t counter, bool hv_bus_active);
-  void apply_e2e_3d2(uint8_t counter, bool hv_bus_active);
-  void apply_e2e_3fd(uint8_t counter);
+  void send_e2e_frame(CAN_frame& frame, uint8_t counter_byte, uint8_t crc_byte);
+  void set_variant(uint8_t cells, uint32_t capacity_Wh);
+  void handle_uds_seq_rx(const CAN_frame& rx);
+  void tick_uds_seq(unsigned long currentMillis);
   void snoop_uds_dtc_response(const CAN_frame& rx);
 };
 
