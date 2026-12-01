@@ -1,12 +1,13 @@
 #include "ECMP-BATTERY.h"
+#include <Arduino.h>
 #include "../communication/can/comm_can.h"
 #include "../datalayer/datalayer.h"
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
 // ============================================================================
-// MINIMAL CAR-TX TEST SWITCHES
-// With all 4 commented out, ONLY 6 core frames are sent (~57 fps, zero 10ms frames!):
+// MINIMAL CAR-TX SWITCHES
+// With all 4 commented out, ONLY 6 core frames are transmitted (~57 fps, zero 10ms frames!):
 //   0x27A (50ms), 0x342 (40ms), 0x448 (100ms), 0x382 (100ms), 0x552 (1000ms), 0x786 (1000ms)
 // Uncomment one group at a time ONLY if contactors refuse to close or drop to Level 3!
 // ============================================================================
@@ -14,45 +15,6 @@
 //#define TX_ADD_OBC           // +4 OBC frames (441, 531, 541, 551)
 //#define TX_ADD_MCU_CMM       // +3 MCU/CMM frames (1F8, 186, 526)
 //#define TX_ADD_LEGACY_EXTRA  // +15 extra 600e frames (17B, 12D, 2E2, 428, 0A6, 281, 31D, 31E, 501, 586, 0AE, 591, 5A6, 5C6, 55F)
-
-// Store up to 16 unique live JDD fault codes broadcast from BMS on 0x774
-static constexpr uint8_t MAX_JDD_DTCS = 16;
-static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
-static uint8_t jdd_dtc_count = 0;
-static String reset_log = "Not run yet";
-
-// 50ms Car-TX quiet window whenever 0x694 starts a multi-frame ISO-TP reply (e.g., Read DTC 59 02!)
-static unsigned long isotp_quiet_until_ms = 0;
-
-// Verified eCMP v2 / STLA Real SOH signals (broadcast 0x5B5 lo12 * 0.03% + UDS 0xDF49/0xDF44)
-static constexpr uint16_t PID_SOH_PACK = 0xDF49;
-static constexpr uint16_t PID_SOH_MIN_CELL = 0xDF44;
-static uint16_t soh_5b5_pptt = 0;      // 0..10000 (0.01% units)
-static uint16_t pid_soh_pack = 0;      // 0..1000  (0.1% units from 0xDF49)
-static uint16_t pid_soh_min_cell = 0;  // 0..1000  (0.1% units from 0xDF44)
-
-// Additional eCMP v2 UDS reset & JDD frames
-static constexpr CAN_frame ECMP_BREAKER_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDD, 0x0B}};
-static constexpr CAN_frame ECMP_UV_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDF, 0xFC}};
-static constexpr CAN_frame ECMP_UV_RESET_PROGRESS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x03, 0xDF, 0xFC}};
-static constexpr CAN_frame ECMP_CLEAR_DTCS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x14, 0xFF, 0xFF, 0xFF}};
-static constexpr CAN_frame ECMP_DIAG_STOP = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x10, 0x01}};
-static constexpr CAN_frame ECMP_ECU_RESET_SOFT = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x11, 0x03}};
-#ifdef TX_ADD_LEGACY_EXTRA
-static constexpr CAN_frame TX_55F = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x55F, .data = {0x82}};
-#endif
-
-static void log_reset_step(const char* label, const CAN_frame& rx) {
-  char buf[32];
-  if (rx.data.u8[1] == 0x7F) {
-    snprintf(buf, sizeof(buf), "%s:NRC(%02X) ", label, rx.data.u8[3]);
-  } else if (rx.data.u8[1] == 0x71 && rx.data.u8[2] == 0x03) {
-    snprintf(buf, sizeof(buf), "%s:OK(%02X) ", label, rx.data.u8[5]);
-  } else {
-    snprintf(buf, sizeof(buf), "%s:%02X ", label, rx.data.u8[1]);
-  }
-  reset_log += buf;
-}
 
 // Universal Stellantis eCMP v2 / STLA 4-bit PSA nibble-sum checksum
 static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t counter, bool cnt_in_high_nibble) {
@@ -69,19 +31,71 @@ static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t count
                                                : static_cast<uint8_t>((chk << 4) | cnt);
 }
 
-void EcmpBattery::update_values() {
-  if (NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY >= 80 && NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY <= MAX_AMOUNT_CELLS) {
-    datalayer_battery->info.number_of_cells = NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY;
-    datalayer_battery->info.max_design_voltage_dV =
-        (static_cast<uint32_t>(NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY) * MAX_CELL_VOLTAGE_MV) / 100;
-    datalayer_battery->info.min_design_voltage_dV =
-        (static_cast<uint32_t>(NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY) * MIN_CELL_VOLTAGE_MV) / 100;
+void EcmpBattery::set_variant(uint8_t cells, uint8_t temp_sensors) {
+  if (cells >= 80 && cells <= MAX_CELLS && cells <= MAX_AMOUNT_CELLS) {
+    number_of_cells = cells;
+    datalayer_battery->info.number_of_cells = cells;
+    datalayer_battery->info.max_design_voltage_dV = (static_cast<uint32_t>(cells) * MAX_CELL_VOLTAGE_MV) / 100;
+    datalayer_battery->info.min_design_voltage_dV = (static_cast<uint32_t>(cells) * MIN_CELL_VOLTAGE_MV) / 100;
+    for (uint8_t i = cells; i < MAX_CELLS; i++) {
+      cellvoltages[i] = 0;
+    }
   }
+  if (temp_sensors > 0 && temp_sensors <= 56) {
+    number_of_temp_sensors = temp_sensors;
+    for (uint8_t i = temp_sensors; i < 56; i++) {
+      celltemp_valid[i] = false;
+    }
+  }
+}
 
+void EcmpBattery::log_uds_step(const char* label, uint8_t sid, const uint8_t* data, uint16_t len) {
+  char buf[32];
+  if (sid == 0x7F && len >= 3) {
+    snprintf(buf, sizeof(buf), "%s:NRC(%02X) ", label, data[2]);
+  } else if (sid == 0x71 && len >= 5 && data[1] == 0x03) {
+    snprintf(buf, sizeof(buf), "%s:OK(%02X) ", label, data[4]);
+  } else {
+    snprintf(buf, sizeof(buf), "%s:%02X ", label, sid);
+  }
+  reset_log += buf;
+}
+
+void EcmpBattery::queue_uds_reset(PendingReset type) {
+  if (uds_reset_active) {
+    return;
+  }
+  pending_reset = type;
+  uds_reset_active = true;
+  reset_wait_start_ms = millis();
+  routine_poll_count = 0;
+  switch (type) {
+    case RESET_CONTACTOR: reset_log = "CONT: "; break;
+    case RESET_CRASH: reset_log = "CRASH: "; break;
+    case RESET_ISOLATION: reset_log = "ISO: "; break;
+    case RESET_BMS: reset_log = "BMSRST: "; break;
+    default: reset_log = ""; break;
+  }
+}
+
+void EcmpBattery::finish_uds_reset(bool clear_jdd_list) {
+  if (clear_jdd_list) {
+    jdd_dtc_count = 0;
+  }
+  uds_reset_active = false;
+  pending_reset = RESET_NONE;
+  routine_poll_count = 0;
+  cmd_state = CMD_IDLE;
+  state_entered_ms = 0;
+  closed_confirmed_ms = 0;
+}
+
+void EcmpBattery::update_values() {
   if (HV_BATT_SOC <= 1000) {
     datalayer_battery->status.real_soc = HV_BATT_SOC * 10;
   }
 
+  // Real SOH: prefer verified UDS 0xDF49 (0.1%), fallback to broadcast 0x5B5 second 12 bits (* 0.03%)
   if (pid_soh_pack > 0 && pid_soh_pack <= 1000) {
     datalayer_battery->status.soh_pptt = pid_soh_pack * 10;
   } else if (soh_5b5_pptt > 0 && soh_5b5_pptt <= 10000) {
@@ -99,9 +113,9 @@ void EcmpBattery::update_values() {
         datalayer_battery->info.total_capacity_Wh);
   }
 
-  uint8_t num_cells = datalayer_battery->info.number_of_cells;
-  if (num_cells > 108) {
-    num_cells = 108;
+  uint8_t num_cells = number_of_cells;
+  if (num_cells > MAX_CELLS) {
+    num_cells = MAX_CELLS;
   }
   for (uint8_t i = num_cells; i < MAX_AMOUNT_CELLS; i++) {
     datalayer_battery->status.cell_voltages_mV[i] = 0;
@@ -136,12 +150,12 @@ void EcmpBattery::update_values() {
     datalayer_battery->status.cell_max_voltage_mV = 3700;
   }
 
-  if (CONTACTORS_STATE == 2 && HV_BATT_REAL_VOLT_HD > 3000) {
+  if (CONTACTORS_STATE == 2 && HV_BATT_REAL_VOLT_HD > 2800) {
     datalayer_battery->status.voltage_dV = HV_BATT_REAL_VOLT_HD;
-  } else if (valid_cell_count > 0 && sum_cells_mV > 0) {
+  } else if (num_cells > 0 && valid_cell_count > 0 && sum_cells_mV > 0) {
     uint32_t est_pack_mV = (sum_cells_mV / valid_cell_count) * num_cells;
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
-  } else if (CELL_MIN_MV_5A3 > 3000 && CELL_MAX_MV_5A3 > 3000) {
+  } else if (num_cells > 0 && CELL_MIN_MV_5A3 > 3000 && CELL_MAX_MV_5A3 > 3000) {
     uint32_t avg_mv = (static_cast<uint32_t>(CELL_MIN_MV_5A3) + CELL_MAX_MV_5A3) / 2;
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>((avg_mv * num_cells) / 100);
   } else if (datalayer_battery->status.voltage_dV == 0) {
@@ -153,20 +167,26 @@ void EcmpBattery::update_values() {
       (static_cast<int32_t>(datalayer_battery->status.voltage_dV) *
        static_cast<int32_t>(datalayer_battery->status.current_dA)) / 100;
 
-  uint32_t max_chg_W = 0;
-  if (HV_BATT_STABLE_CH_POWER_HD < 10000) {
-    max_chg_W = static_cast<uint32_t>(10000 - HV_BATT_STABLE_CH_POWER_HD) * 100;
-  } else if (HV_BATT_NOM_CH_POWER_HD < 10000) {
-    max_chg_W = static_cast<uint32_t>(10000 - HV_BATT_NOM_CH_POWER_HD) * 100;
+  // Keep power limits 0 W until pack variant (96S vs 102S) is identified by 0x583
+  if (number_of_cells == 0) {
+    datalayer_battery->status.max_charge_power_W = 0;
+    datalayer_battery->status.max_discharge_power_W = 0;
+  } else {
+    uint32_t max_chg_W = 0;
+    if (HV_BATT_STABLE_CH_POWER_HD < 10000) {
+      max_chg_W = static_cast<uint32_t>(10000 - HV_BATT_STABLE_CH_POWER_HD) * 100;
+    } else if (HV_BATT_NOM_CH_POWER_HD < 10000) {
+      max_chg_W = static_cast<uint32_t>(10000 - HV_BATT_NOM_CH_POWER_HD) * 100;
+    }
+    uint32_t max_disch_W = static_cast<uint32_t>(HV_BATT_NOMINAL_DISCH_POWER_HD) * 100;
+    if (max_disch_W == 0) {
+      max_disch_W = static_cast<uint32_t>(HV_BATT_PEAK_DISCH_POWER_HD) * 100;
+    }
+    datalayer_battery->status.max_charge_power_W = max_chg_W;
+    datalayer_battery->status.max_discharge_power_W = max_disch_W;
   }
-  uint32_t max_disch_W = static_cast<uint32_t>(HV_BATT_NOMINAL_DISCH_POWER_HD) * 100;
-  if (max_disch_W == 0) {
-    max_disch_W = static_cast<uint32_t>(HV_BATT_PEAK_DISCH_POWER_HD) * 100;
-  }
-  datalayer_battery->status.max_charge_power_W = max_chg_W;
-  datalayer_battery->status.max_discharge_power_W = max_disch_W;
 
-  uint8_t num_temps = NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY;
+  uint8_t num_temps = number_of_temp_sensors;
   if (num_temps == 0 || num_temps > 56) {
     num_temps = 56;
   }
@@ -315,8 +335,10 @@ String EcmpBattery::get_uds_info_html() {
   content << "<h4>HV Link Voltage (0x373 / 0x353): " << String(HV_BATT_REAL_VOLT_HD / 10.0f, 1)
           << " V / " << String(HV_BATT_COP_VOLTAGE / 10.0f, 1) << " V</h4>";
   content << "<h4>BMS Current (0x373): " << String(HV_BATT_REAL_CURR_HD / 10.0f, 1) << " A</h4>";
-  content << "<h4>Cells / Temp Sensors (0x583): " << String(NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY)
-          << "S / " << String(NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY) << " sensors</h4>";
+  content << "<h4>Pack Variant (0x583): "
+          << (number_of_cells ? String(number_of_cells) + "S / " + String(number_of_temp_sensors) + " temps"
+                              : String("Not identified yet (0 W allowed)"))
+          << "</h4>";
   content << "<h4>Max/Min Cell (0x5A3): #" << String(CELL_MAX_IDX_5A3) << " " << String(CELL_MAX_MV_5A3)
           << " mV / #" << String(CELL_MIN_IDX_5A3) << " " << String(CELL_MIN_MV_5A3) << " mV</h4>";
   content << "<h4>SOE (0x3B4): " << String(HV_BATT_SOE_HD * 10) << " / " << String(HV_BATT_SOE_MAX * 100) << " Wh</h4>";
@@ -350,21 +372,20 @@ String EcmpBattery::get_uds_info_html() {
 }
 
 void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
-  // Pause Car-TX for 50ms whenever 0x694 starts a multi-frame ISO-TP response (e.g. Read DTC 59 02!)
+  // Pause Car-TX for 50ms whenever 0x694 starts a multi-frame ISO-TP reply (e.g., Read DTC 59 02)
   if (rx_frame.ID == 0x694 && rx_frame.DLC >= 2 && (rx_frame.data.u8[0] & 0xF0) == 0x10) {
     isotp_quiet_until_ms = millis() + 50;
   }
 
-  if (!(UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset || UserRequestBmsReset)) {
-    if (handle_incoming_uds_can_frame(rx_frame)) {
-      return;
-    }
+  // All 0x694 UDS traffic is handled cleanly by UdsCanBattery (PIDs, Read/Erase DTC, and reset sequences)
+  if (rx_frame.ID == 0x694) {
+    handle_incoming_uds_can_frame(rx_frame);
+    return;
   }
 
   switch (rx_frame.ID) {
     case 0x334: {
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8 && HV_BATT_SOC <= 1000) {
+      if (rx_frame.DLC == 8 && HV_BATT_SOC <= 1000 && number_of_cells > 0) {
         uint8_t mux = rx_frame.data.u8[0] >> 3;
         uint64_t val56 = (static_cast<uint64_t>(rx_frame.data.u8[1]) << 48) |
                          (static_cast<uint64_t>(rx_frame.data.u8[2]) << 40) |
@@ -375,7 +396,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
                          (static_cast<uint64_t>(rx_frame.data.u8[7]));
         for (uint8_t k = 0; k < 4; k++) {
           uint16_t idx = mux * 4 + k;
-          if (idx < NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY && idx < 108) {
+          if (idx < number_of_cells && idx < MAX_CELLS) {
             uint16_t mv = static_cast<uint16_t>((val56 >> (42 - 14 * k)) & 0x3FFF);
             if (mv > 3000 && mv <= 4500) {
               cellvoltages[idx] = mv;
@@ -387,13 +408,12 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     }
 
     case 0x3F4: {
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8 && HV_BATT_SOC <= 1000) {
+      if (rx_frame.DLC == 8 && HV_BATT_SOC <= 1000 && number_of_temp_sensors > 0) {
         uint8_t mux = (rx_frame.data.u8[0] & 0xE0) >> 5;
         for (uint8_t k = 0; k < 7; k++) {
           uint8_t idx = mux * 7 + k;
           uint8_t raw = rx_frame.data.u8[1 + k];
-          if (idx < NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY && idx < 56 && raw < 0xFA && raw != 0x28) {
+          if (idx < number_of_temp_sensors && idx < 56 && raw < 0xFA && raw != 0x28) {
             if (raw == 0x41 && TEMPERATURE_MINIMUM_C < 18) {
               continue;
             }
@@ -406,7 +426,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     }
 
     case 0x353:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 5) {
         HV_BATT_COP_VOLTAGE = (rx_frame.data.u8[1] << 5) | (rx_frame.data.u8[2] >> 3);
         HV_BATT_COP_CURRENT =
@@ -414,7 +433,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x373:
+    case 0x373:  // Critical live voltage, current & fault severity frame
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_REAL_CURR_HD = static_cast<int16_t>((rx_frame.data.u8[1] << 8) | rx_frame.data.u8[2]);
@@ -423,7 +442,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x4F4:
+    case 0x4F4:  // Critical live SOC & contactor state frame
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_SOC = (rx_frame.data.u8[1] << 2) | (rx_frame.data.u8[2] >> 6);
@@ -433,7 +452,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x3B4:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         uint16_t soe_hd = ((rx_frame.data.u8[4] & 0x03) << 12) | (rx_frame.data.u8[5] << 4) |
                           ((rx_frame.data.u8[6] & 0xF0) >> 4);
@@ -448,7 +466,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x414:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 3) {
         HV_BATT_REAL_POWER_HD =
             static_cast<int16_t>((rx_frame.data.u8[1] << 8) | rx_frame.data.u8[2]) >> 1;
@@ -456,7 +473,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x554:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_PEAK_DISCH_POWER_HD = (rx_frame.data.u8[1] << 6) | (rx_frame.data.u8[2] >> 2);
         HV_BATT_PEAK_CH_POWER_HD =
@@ -466,7 +482,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x4D4:
+    case 0x4D4:  // Critical live charge/discharge power limits frame
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_STABLE_CH_POWER_HD = (rx_frame.data.u8[1] << 6) | (rx_frame.data.u8[2] >> 2);
@@ -478,14 +494,12 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x314:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 3) {
         MIN_ALLOW_DISCHRG_VOLTAGE = (rx_frame.data.u8[1] << 3) | (rx_frame.data.u8[2] >> 5);
       }
       break;
 
     case 0x574:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 7) {
         HV_BATT_FC_INSU_MINUS_RES = (rx_frame.data.u8[0] << 5) | (rx_frame.data.u8[1] >> 3);
         HV_BATT_FC_VHL_INSU_PLUS_RES =
@@ -497,7 +511,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x583:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 7) {
         if (rx_frame.data.u8[2] < 0xFA) {
           TEMPERATURE_MINIMUM_C = static_cast<int8_t>(static_cast<int16_t>(rx_frame.data.u8[2]) - 40);
@@ -514,23 +527,11 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         ALERT_CELL_POOR_CONSIST = (rx_frame.data.u8[4] & 0x40) != 0;
         ALERT_OVERCHARGE = (rx_frame.data.u8[4] & 0x20) != 0;
         CONTACTOR_OPENING_REASON = (rx_frame.data.u8[4] & 0x1C) >> 2;
-        if (rx_frame.data.u8[5] > 0 && rx_frame.data.u8[5] <= 56) {
-          NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY = rx_frame.data.u8[5];
-          for (uint8_t i = NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY; i < 56; i++) {
-            celltemp_valid[i] = false;
-          }
-        }
-        if (rx_frame.data.u8[6] >= 80 && rx_frame.data.u8[6] <= 108) {
-          NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY = rx_frame.data.u8[6];
-          for (uint8_t i = NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY; i < 108; i++) {
-            cellvoltages[i] = 0;
-          }
-        }
+        set_variant(rx_frame.data.u8[6], rx_frame.data.u8[5]);
       }
       break;
 
     case 0x5A3:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         CELL_MAX_IDX_5A3 = rx_frame.data.u8[2];
         CELL_MAX_MV_5A3 = ((rx_frame.data.u8[3] << 8) | rx_frame.data.u8[4]) >> 2;
@@ -540,7 +541,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x5B5:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 3) {
         uint16_t raw_soh_c = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[2];
         if (raw_soh_c > 0 && raw_soh_c < 0xFF0) {
@@ -551,7 +551,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
 
     case 0x774: {
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 4 && rx_frame.data.u8[0] == 0x99 && rx_frame.data.u8[1] != 0xFF) {
         uint32_t dtc24 = (static_cast<uint32_t>(rx_frame.data.u8[1]) << 16) |
                          (static_cast<uint32_t>(rx_frame.data.u8[2]) << 8) |
@@ -569,138 +568,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
     }
-
-    case 0x694:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (UserRequestContactorReset) {
-        uint8_t sid = rx_frame.data.u8[1];
-        uint8_t sub = rx_frame.data.u8[2];
-        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
-          break;
-        }
-        bool is_nrc = (sid == 0x7F);
-
-        if (ContactorResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1003", rx_frame);
-          ContactorResetStatemachine = (sid == 0x50) ? 2 : 14;
-        } else if (ContactorResetStatemachine == 3 && (sid == 0x71 || is_nrc)) {
-          if (is_nrc) log_reset_step("DD35", rx_frame);
-          ContactorResetStatemachine = (sid == 0x71) ? 4 : 6;
-        } else if (ContactorResetStatemachine == 5 && (sid == 0x71 || is_nrc)) {
-          if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
-            ContactorResetStatemachine = 4;
-          } else {
-            log_reset_step("DD35", rx_frame);
-            ContactorResetStatemachine = 6;
-          }
-        } else if (ContactorResetStatemachine == 7 && (sid == 0x71 || is_nrc)) {
-          log_reset_step("DD0B", rx_frame);
-          ContactorResetStatemachine = 8;
-        } else if (ContactorResetStatemachine == 9 && (sid == 0x71 || is_nrc)) {
-          if (is_nrc) log_reset_step("DFFC", rx_frame);
-          ContactorResetStatemachine = (sid == 0x71) ? 10 : 12;
-        } else if (ContactorResetStatemachine == 11 && (sid == 0x71 || is_nrc)) {
-          if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
-            ContactorResetStatemachine = 10;
-          } else {
-            log_reset_step("DFFC", rx_frame);
-            ContactorResetStatemachine = 12;
-          }
-        } else if (ContactorResetStatemachine == 13 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1001", rx_frame);
-          ContactorResetStatemachine = 14;
-        } else if (ContactorResetStatemachine == 15 && (sid == 0x54 || is_nrc)) {
-          log_reset_step("14FF", rx_frame);
-          jdd_dtc_count = 0;
-          UserRequestContactorReset = false;
-          ContactorResetStatemachine = COMPLETED_STATE;
-          timeSpentContactorReset = COMPLETED_STATE;
-          cmd_state = CMD_IDLE;
-          state_entered_ms = 0;
-          closed_confirmed_ms = 0;
-        }
-      } else if (UserRequestBmsReset) {
-        uint8_t sid = rx_frame.data.u8[1];
-        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
-          break;
-        }
-        bool is_nrc = (sid == 0x7F);
-
-        if (BmsResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1003", rx_frame);
-          BmsResetStatemachine = 2;
-        } else if (BmsResetStatemachine == 3 && (sid == 0x51 || is_nrc)) {
-          log_reset_step("1103", rx_frame);
-          jdd_dtc_count = 0;
-          UserRequestBmsReset = false;
-          BmsResetStatemachine = COMPLETED_STATE;
-          timeSpentBmsReset = COMPLETED_STATE;
-          cmd_state = CMD_IDLE;
-          state_entered_ms = 0;
-          closed_confirmed_ms = 0;
-        }
-      } else if (UserRequestCollisionReset) {
-        uint8_t sid = rx_frame.data.u8[1];
-        uint8_t sub = rx_frame.data.u8[2];
-        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
-          break;
-        }
-        bool is_nrc = (sid == 0x7F);
-
-        if (CollisionResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1003", rx_frame);
-          CollisionResetStatemachine = (sid == 0x50) ? 2 : 6;
-        } else if (CollisionResetStatemachine == 3 && (sid == 0x71 || is_nrc)) {
-          if (is_nrc) log_reset_step("DF60", rx_frame);
-          CollisionResetStatemachine = (sid == 0x71) ? 4 : 6;
-        } else if (CollisionResetStatemachine == 5 && (sid == 0x71 || is_nrc)) {
-          if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
-            CollisionResetStatemachine = 4;
-          } else {
-            log_reset_step("DF60", rx_frame);
-            CollisionResetStatemachine = 6;
-          }
-        } else if (CollisionResetStatemachine == 7 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1001", rx_frame);
-          UserRequestCollisionReset = false;
-          CollisionResetStatemachine = COMPLETED_STATE;
-          timeSpentCollisionReset = COMPLETED_STATE;
-          cmd_state = CMD_IDLE;
-          state_entered_ms = 0;
-          closed_confirmed_ms = 0;
-        }
-      } else if (UserRequestIsolationReset) {
-        uint8_t sid = rx_frame.data.u8[1];
-        uint8_t sub = rx_frame.data.u8[2];
-        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
-          break;
-        }
-        bool is_nrc = (sid == 0x7F);
-
-        if (IsolationResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1003", rx_frame);
-          IsolationResetStatemachine = (sid == 0x50) ? 2 : 6;
-        } else if (IsolationResetStatemachine == 3 && (sid == 0x71 || is_nrc)) {
-          if (is_nrc) log_reset_step("DF46", rx_frame);
-          IsolationResetStatemachine = (sid == 0x71) ? 4 : 6;
-        } else if (IsolationResetStatemachine == 5 && (sid == 0x71 || is_nrc)) {
-          if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
-            IsolationResetStatemachine = 4;
-          } else {
-            log_reset_step("DF46", rx_frame);
-            IsolationResetStatemachine = 6;
-          }
-        } else if (IsolationResetStatemachine == 7 && (sid == 0x50 || is_nrc)) {
-          log_reset_step("1001", rx_frame);
-          UserRequestIsolationReset = false;
-          IsolationResetStatemachine = COMPLETED_STATE;
-          timeSpentIsolationReset = COMPLETED_STATE;
-          cmd_state = CMD_IDLE;
-          state_entered_ms = 0;
-          closed_confirmed_ms = 0;
-        }
-      }
-      break;
 
     default:
       break;
@@ -732,6 +599,205 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
   return 0;
 }
 
+void EcmpBattery::on_uds_sequence_step(uint16_t state, uint8_t sid, const uint8_t* data, uint16_t len) {
+  const uint8_t ext_session = Session::ExtendedSession;
+  const uint8_t def_session = Session::DefaultSession;
+
+  switch (state) {
+    // ==================== 4-in-1 CONTACTOR RESET ====================
+    case STATE_CONT_SESSION:
+      if (sid == 0) {
+        send_sequence_message(STATE_CONT_SESSION, SID::DiagnosticSessionControl, &ext_session, 1);
+      } else {
+        log_uds_step("1003", sid, data, len);
+        if (sid == 0x50) {
+          const uint8_t cmd[] = {RoutineAction::Start, 0xDD, 0x35};
+          send_sequence_message(STATE_CONT_DD35_START, SID::RoutineControl, cmd, sizeof(cmd));
+        } else {
+          const uint8_t clear_all[] = {0xFF, 0xFF, 0xFF};
+          send_sequence_message(STATE_CONT_CLEAR_DTC, SID::ClearDiagnosticInformation, clear_all, sizeof(clear_all),
+                                CLEAR_DTC_TIMEOUT_TICKS);
+        }
+      }
+      break;
+
+    case STATE_CONT_DD35_START:
+      if (sid == 0x71) {
+        routine_poll_count = 0;
+        const uint8_t poll[] = {0x03, 0xDD, 0x35};
+        send_sequence_message(STATE_CONT_DD35_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DD35", sid, data, len);
+        const uint8_t cmd[] = {RoutineAction::Start, 0xDD, 0x0B};
+        send_sequence_message(STATE_CONT_DD0B_START, SID::RoutineControl, cmd, sizeof(cmd));
+      }
+      break;
+
+    case STATE_CONT_DD35_POLL:
+      if (sid == 0x71 && len >= 5 && data[4] == 0x01 && ++routine_poll_count < 25) {
+        const uint8_t poll[] = {0x03, 0xDD, 0x35};
+        send_sequence_message(STATE_CONT_DD35_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DD35", sid, data, len);
+        const uint8_t cmd[] = {RoutineAction::Start, 0xDD, 0x0B};
+        send_sequence_message(STATE_CONT_DD0B_START, SID::RoutineControl, cmd, sizeof(cmd));
+      }
+      break;
+
+    case STATE_CONT_DD0B_START: {
+      log_uds_step("DD0B", sid, data, len);
+      const uint8_t cmd[] = {RoutineAction::Start, 0xDF, 0xFC};
+      send_sequence_message(STATE_CONT_DFFC_START, SID::RoutineControl, cmd, sizeof(cmd));
+      break;
+    }
+
+    case STATE_CONT_DFFC_START:
+      if (sid == 0x71) {
+        routine_poll_count = 0;
+        const uint8_t poll[] = {0x03, 0xDF, 0xFC};
+        send_sequence_message(STATE_CONT_DFFC_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DFFC", sid, data, len);
+        send_sequence_message(STATE_CONT_DEFAULT, SID::DiagnosticSessionControl, &def_session, 1);
+      }
+      break;
+
+    case STATE_CONT_DFFC_POLL:
+      if (sid == 0x71 && len >= 5 && data[4] == 0x01 && ++routine_poll_count < 25) {
+        const uint8_t poll[] = {0x03, 0xDF, 0xFC};
+        send_sequence_message(STATE_CONT_DFFC_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DFFC", sid, data, len);
+        send_sequence_message(STATE_CONT_DEFAULT, SID::DiagnosticSessionControl, &def_session, 1);
+      }
+      break;
+
+    case STATE_CONT_DEFAULT: {
+      log_uds_step("1001", sid, data, len);
+      const uint8_t clear_all[] = {0xFF, 0xFF, 0xFF};
+      send_sequence_message(STATE_CONT_CLEAR_DTC, SID::ClearDiagnosticInformation, clear_all, sizeof(clear_all),
+                            CLEAR_DTC_TIMEOUT_TICKS);
+      break;
+    }
+
+    case STATE_CONT_CLEAR_DTC:
+      log_uds_step("14FF", sid, data, len);
+      finish_uds_reset(true);
+      break;
+
+    // ==================== CRASH RESET (DF 60) ====================
+    case STATE_CRASH_SESSION:
+      if (sid == 0) {
+        send_sequence_message(STATE_CRASH_SESSION, SID::DiagnosticSessionControl, &ext_session, 1);
+      } else {
+        log_uds_step("1003", sid, data, len);
+        if (sid == 0x50) {
+          const uint8_t cmd[] = {RoutineAction::Start, 0xDF, 0x60};
+          send_sequence_message(STATE_CRASH_DF60_START, SID::RoutineControl, cmd, sizeof(cmd));
+        } else {
+          finish_uds_reset(false);
+        }
+      }
+      break;
+
+    case STATE_CRASH_DF60_START:
+      if (sid == 0x71) {
+        routine_poll_count = 0;
+        const uint8_t poll[] = {0x03, 0xDF, 0x60};
+        send_sequence_message(STATE_CRASH_DF60_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DF60", sid, data, len);
+        send_sequence_message(STATE_CRASH_DEFAULT, SID::DiagnosticSessionControl, &def_session, 1);
+      }
+      break;
+
+    case STATE_CRASH_DF60_POLL:
+      if (sid == 0x71 && len >= 5 && data[4] == 0x01 && ++routine_poll_count < 25) {
+        const uint8_t poll[] = {0x03, 0xDF, 0x60};
+        send_sequence_message(STATE_CRASH_DF60_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DF60", sid, data, len);
+        send_sequence_message(STATE_CRASH_DEFAULT, SID::DiagnosticSessionControl, &def_session, 1);
+      }
+      break;
+
+    case STATE_CRASH_DEFAULT:
+      log_uds_step("1001", sid, data, len);
+      finish_uds_reset(false);
+      break;
+
+    // ==================== ISOLATION RESET (DF 46) ====================
+    case STATE_ISO_SESSION:
+      if (sid == 0) {
+        send_sequence_message(STATE_ISO_SESSION, SID::DiagnosticSessionControl, &ext_session, 1);
+      } else {
+        log_uds_step("1003", sid, data, len);
+        if (sid == 0x50) {
+          const uint8_t cmd[] = {RoutineAction::Start, 0xDF, 0x46};
+          send_sequence_message(STATE_ISO_DF46_START, SID::RoutineControl, cmd, sizeof(cmd));
+        } else {
+          finish_uds_reset(false);
+        }
+      }
+      break;
+
+    case STATE_ISO_DF46_START:
+      if (sid == 0x71) {
+        routine_poll_count = 0;
+        const uint8_t poll[] = {0x03, 0xDF, 0x46};
+        send_sequence_message(STATE_ISO_DF46_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DF46", sid, data, len);
+        send_sequence_message(STATE_ISO_DEFAULT, SID::DiagnosticSessionControl, &def_session, 1);
+      }
+      break;
+
+    case STATE_ISO_DF46_POLL:
+      if (sid == 0x71 && len >= 5 && data[4] == 0x01 && ++routine_poll_count < 25) {
+        const uint8_t poll[] = {0x03, 0xDF, 0x46};
+        send_sequence_message(STATE_ISO_DF46_POLL, SID::RoutineControl, poll, sizeof(poll));
+      } else {
+        log_uds_step("DF46", sid, data, len);
+        send_sequence_message(STATE_ISO_DEFAULT, SID::DiagnosticSessionControl, &def_session, 1);
+      }
+      break;
+
+    case STATE_ISO_DEFAULT:
+      log_uds_step("1001", sid, data, len);
+      finish_uds_reset(false);
+      break;
+
+    // ==================== SOFT BMS RESET (11 03) ====================
+    case STATE_BMS_SESSION:
+      if (sid == 0) {
+        send_sequence_message(STATE_BMS_SESSION, SID::DiagnosticSessionControl, &ext_session, 1);
+      } else {
+        log_uds_step("1003", sid, data, len);
+        if (sid == 0x50) {
+          const uint8_t soft_reset = 0x03;
+          send_sequence_message(STATE_BMS_RESET_1103, static_cast<SID>(0x11), &soft_reset, 1);
+        } else {
+          finish_uds_reset(false);
+        }
+      }
+      break;
+
+    case STATE_BMS_RESET_1103:
+      log_uds_step("1103", sid, data, len);
+      finish_uds_reset(true);
+      break;
+
+    default:
+      finish_uds_reset(false);
+      break;
+  }
+}
+
+void EcmpBattery::on_uds_sequence_timeout(uint16_t state) {
+  reset_log += "TIMEOUT(" + String(state) + ")";
+  finish_uds_reset(false);
+}
+
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
   static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle)
@@ -756,21 +822,40 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
+  // Auto-clear a false weld latch once physical output voltage is proven < 20 V
   if (cmd_state == CMD_IDLE && CONTACTORS_STATE == 0 &&
       HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200 &&
       pid_welding_detection != 0 && pid_welding_detection != NOT_SAMPLED_YET &&
-      !auto_weld_reset_done && !UserRequestContactorReset) {
-    UserRequestContactorReset = true;
-    ContactorResetStatemachine = 0;
-    timeSpentContactorReset = 0;
+      !auto_weld_reset_done && !uds_reset_active) {
     auto_weld_reset_done = true;
+    queue_uds_reset(RESET_CONTACTOR);
   }
 
-  bool reset_active = UserRequestContactorReset || UserRequestCollisionReset ||
-                      UserRequestIsolationReset || UserRequestBmsReset;
-  bool want_open = (datalayer.system.status.system_status == FAULT) || reset_active;
+  // Launch queued UDS reset after 1.0 s in clean CMD_IDLE
+  if (pending_reset != RESET_NONE && (currentMillis - reset_wait_start_ms) >= 1000) {
+    uint16_t start_state = STATE_CONT_SESSION;
+    switch (pending_reset) {
+      case RESET_CONTACTOR: start_state = STATE_CONT_SESSION; break;
+      case RESET_CRASH: start_state = STATE_CRASH_SESSION; break;
+      case RESET_ISOLATION: start_state = STATE_ISO_SESSION; break;
+      case RESET_BMS: start_state = STATE_BMS_SESSION; break;
+      default: break;
+    }
+    if (start_sequence(start_state)) {
+      pending_reset = RESET_NONE;
+    } else if ((currentMillis - reset_wait_start_ms) >= 5000) {
+      reset_log += "BUSY_TIMEOUT";
+      finish_uds_reset(false);
+    }
+  }
 
-  if (want_open) {
+  // Contactor permission: matches Jonny's Fiat 500e guard (inverter + no fault + variant known + no reset)
+  bool allow_close = datalayer.system.status.inverter_allows_contactor_closing &&
+                     (datalayer.system.status.system_status != FAULT) &&
+                     (number_of_cells != 0) &&
+                     !uds_reset_active;
+
+  if (!allow_close) {
     if (cmd_state != CMD_IDLE) {
       cmd_state = CMD_IDLE;
       state_entered_ms = currentMillis;
@@ -833,139 +918,10 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
                        (cmd_state == CMD_IDLE && HV_BATT_REAL_VOLT_HD > 200);
   (void)hv_bus_active;
 
-  if (!reset_active) {
-    transmit_uds_can(currentMillis);
-  }
+  // Base UdsCanBattery drives all PIDs, Read/Erase DTC, and custom reset sequences cleanly
+  transmit_uds_can(currentMillis);
 
-  // 250 ms UDS reset state machines
-  if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
-    previousMillis250 = currentMillis;
-    if (UserRequestContactorReset) {
-      if (ContactorResetStatemachine == 0) {
-        if (timeSpentContactorReset == 0) {
-          reset_log = "CONT: ";
-        }
-        if (timeSpentContactorReset >= 4) {
-          transmit_can_frame(&ECMP_DIAG_START);
-          ContactorResetStatemachine = 1;
-        }
-      } else if (ContactorResetStatemachine == 2) {
-        transmit_can_frame(&ECMP_CONTACTOR_RESET_START);
-        ContactorResetStatemachine = 3;
-      } else if (ContactorResetStatemachine == 4) {
-        transmit_can_frame(&ECMP_CONTACTOR_RESET_PROGRESS);
-        ContactorResetStatemachine = 5;
-      } else if (ContactorResetStatemachine == 6) {
-        transmit_can_frame(&ECMP_BREAKER_RESET_START);
-        ContactorResetStatemachine = 7;
-      } else if (ContactorResetStatemachine == 8) {
-        transmit_can_frame(&ECMP_UV_RESET_START);
-        ContactorResetStatemachine = 9;
-      } else if (ContactorResetStatemachine == 10) {
-        transmit_can_frame(&ECMP_UV_RESET_PROGRESS);
-        ContactorResetStatemachine = 11;
-      } else if (ContactorResetStatemachine == 12) {
-        transmit_can_frame(&ECMP_DIAG_STOP);
-        ContactorResetStatemachine = 13;
-      } else if (ContactorResetStatemachine == 14) {
-        transmit_can_frame(&ECMP_CLEAR_DTCS);
-        ContactorResetStatemachine = 15;
-      }
-      if (++timeSpentContactorReset > 80) {
-        reset_log += "TIMEOUT";
-        UserRequestContactorReset = false;
-        ContactorResetStatemachine = COMPLETED_STATE;
-        timeSpentContactorReset = COMPLETED_STATE;
-        cmd_state = CMD_IDLE;
-        state_entered_ms = 0;
-      }
-    } else if (UserRequestBmsReset) {
-      if (BmsResetStatemachine == 0) {
-        if (timeSpentBmsReset == 0) {
-          reset_log = "BMSRST: ";
-        }
-        if (timeSpentBmsReset >= 4) {
-          transmit_can_frame(&ECMP_DIAG_START);
-          BmsResetStatemachine = 1;
-        }
-      } else if (BmsResetStatemachine == 2) {
-        transmit_can_frame(&ECMP_ECU_RESET_SOFT);
-        BmsResetStatemachine = 3;
-      } else if (BmsResetStatemachine == 3) {
-        reset_log += "1103:SENT ";
-        jdd_dtc_count = 0;
-        UserRequestBmsReset = false;
-        BmsResetStatemachine = COMPLETED_STATE;
-        timeSpentBmsReset = COMPLETED_STATE;
-        cmd_state = CMD_IDLE;
-        state_entered_ms = 0;
-      }
-      if (++timeSpentBmsReset > 40) {
-        reset_log += "TIMEOUT";
-        UserRequestBmsReset = false;
-        BmsResetStatemachine = COMPLETED_STATE;
-        timeSpentBmsReset = COMPLETED_STATE;
-        cmd_state = CMD_IDLE;
-        state_entered_ms = 0;
-      }
-    } else if (UserRequestCollisionReset) {
-      if (CollisionResetStatemachine == 0) {
-        if (timeSpentCollisionReset == 0) {
-          reset_log = "CRASH: ";
-        }
-        if (timeSpentCollisionReset >= 4) {
-          transmit_can_frame(&ECMP_DIAG_START);
-          CollisionResetStatemachine = 1;
-        }
-      } else if (CollisionResetStatemachine == 2) {
-        transmit_can_frame(&ECMP_COLLISION_RESET_START);
-        CollisionResetStatemachine = 3;
-      } else if (CollisionResetStatemachine == 4) {
-        transmit_can_frame(&ECMP_COLLISION_RESET_PROGRESS);
-        CollisionResetStatemachine = 5;
-      } else if (CollisionResetStatemachine == 6) {
-        transmit_can_frame(&ECMP_DIAG_STOP);
-        CollisionResetStatemachine = 7;
-      }
-      if (++timeSpentCollisionReset > 60) {
-        reset_log += "TIMEOUT";
-        UserRequestCollisionReset = false;
-        CollisionResetStatemachine = COMPLETED_STATE;
-        timeSpentCollisionReset = COMPLETED_STATE;
-        cmd_state = CMD_IDLE;
-        state_entered_ms = 0;
-      }
-    } else if (UserRequestIsolationReset) {
-      if (IsolationResetStatemachine == 0) {
-        if (timeSpentIsolationReset == 0) {
-          reset_log = "ISO: ";
-        }
-        if (timeSpentIsolationReset >= 4) {
-          transmit_can_frame(&ECMP_DIAG_START);
-          IsolationResetStatemachine = 1;
-        }
-      } else if (IsolationResetStatemachine == 2) {
-        transmit_can_frame(&ECMP_ISOLATION_RESET_START);
-        IsolationResetStatemachine = 3;
-      } else if (IsolationResetStatemachine == 4) {
-        transmit_can_frame(&ECMP_ISOLATION_RESET_PROGRESS);
-        IsolationResetStatemachine = 5;
-      } else if (IsolationResetStatemachine == 6) {
-        transmit_can_frame(&ECMP_DIAG_STOP);
-        IsolationResetStatemachine = 7;
-      }
-      if (++timeSpentIsolationReset > 60) {
-        reset_log += "TIMEOUT";
-        UserRequestIsolationReset = false;
-        IsolationResetStatemachine = COMPLETED_STATE;
-        timeSpentIsolationReset = COMPLETED_STATE;
-        cmd_state = CMD_IDLE;
-        state_entered_ms = 0;
-      }
-    }
-  }
-
-  // Keep bus quiet for 50ms whenever 0x694 is streaming a multi-frame ISO-TP response (e.g. Read DTC 59 02!)
+  // Keep bus quiet for 50ms whenever 0x694 is streaming a multi-frame ISO-TP reply (Read DTC)
   if (currentMillis < isotp_quiet_until_ms) {
     return;
   }
@@ -1210,13 +1166,14 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
 void EcmpBattery::setup(void) {
   strncpy(datalayer.system.info.battery_protocol, Name, 63);
   datalayer.system.info.battery_protocol[63] = '\0';
-  datalayer_battery->info.number_of_cells = DEFAULT_NUMBER_OF_CELLS;
+  // Variant unknown until 0x583 arrives: wide voltage range, 0 cells, 0 W limits
+  datalayer_battery->info.number_of_cells = 0;
   datalayer_battery->info.total_capacity_Wh = 54000;
   datalayer_battery->info.max_cell_voltage_mV = MAX_CELL_VOLTAGE_MV;
   datalayer_battery->info.min_cell_voltage_mV = MIN_CELL_VOLTAGE_MV;
   datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
-  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_DV;
-  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
+  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_WIDE_DV;
+  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_WIDE_DV;
   datalayer.system.status.battery_allows_contactor_closing = true;
 
   setup_uds(0x6B4, 0x694);
